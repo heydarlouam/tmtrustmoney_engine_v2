@@ -1,0 +1,161 @@
+"""Immutable, validated engine configuration.
+
+Values come from the process environment (``.env`` files are loaded by the
+developer shell, not by this module). Credentials are wrapped in
+:class:`~tmtrustmoney_engine.config.secrets.Secret`, so they are redacted from
+``repr``, ``str`` and ``dataclasses.asdict``.
+
+Validation errors name the offending variable and the rule it broke; they never
+include the offending value, so a secret pasted into the wrong variable cannot
+be echoed into logs.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Final, Literal, cast
+from urllib.parse import urlsplit
+
+from tmtrustmoney_engine.config.secrets import Secret
+
+Environment = Literal["development", "staging", "production"]
+LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+
+_ENVIRONMENTS: Final[frozenset[str]] = frozenset({"development", "staging", "production"})
+_LOG_LEVELS: Final[frozenset[str]] = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
+_REQUIRED_VARIABLES: Final[tuple[str, ...]] = (
+    "TM_SUPABASE_URL",
+    "TM_SUPABASE_SERVICE_KEY",
+    "TM_PRICE_FEED_URL",
+)
+
+# Every URL that reaches a client is validated against the endpoint contract:
+# Supabase is HTTPS-only, the existing Cloudflare worker exposes WebSockets.
+_URL_SCHEMES: Final[Mapping[str, frozenset[str]]] = {
+    "TM_SUPABASE_URL": frozenset({"https"}),
+    "TM_PRICE_FEED_URL": frozenset({"ws", "wss"}),
+}
+
+_ENGINE_ID_PATTERN: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_ENGINE_ID_RULE: Final[str] = (
+    "1-64 characters, starting with a letter or digit, then letters, digits, '.', '_' or '-'"
+)
+
+_DEFAULT_ENVIRONMENT: Final[str] = "development"
+_DEFAULT_LOG_LEVEL: Final[str] = "INFO"
+_DEFAULT_ENGINE_ID: Final[str] = "engine-1"
+
+
+class ConfigurationError(RuntimeError):
+    """Raised when required configuration is missing or invalid."""
+
+
+@dataclass(frozen=True, slots=True)
+class Settings:
+    """Validated runtime configuration for one engine process."""
+
+    environment: Environment
+    log_level: LogLevel
+    engine_id: str
+    supabase_url: str
+    supabase_service_key: Secret
+    price_feed_url: str
+    price_feed_token: Secret | None = None
+
+    @property
+    def is_production(self) -> bool:
+        """Whether this process runs in the production environment."""
+        return self.environment == "production"
+
+    @classmethod
+    def from_env(cls, environ: Mapping[str, str] | None = None) -> Settings:
+        """Build settings from environment variables.
+
+        Args:
+            environ: Mapping to read instead of ``os.environ`` (useful in tests).
+
+        Raises:
+            ConfigurationError: if a required variable is missing or a value is
+                not one of the accepted options. Messages never contain values.
+        """
+        values = os.environ if environ is None else environ
+
+        missing = [name for name in _REQUIRED_VARIABLES if not (values.get(name) or "").strip()]
+        if missing:
+            raise ConfigurationError(
+                "Missing required environment variables: " + ", ".join(missing)
+            )
+
+        environment_raw = _read(values, "TM_ENVIRONMENT") or _DEFAULT_ENVIRONMENT
+        environment_name = environment_raw.lower()
+        if environment_name not in _ENVIRONMENTS:
+            raise ConfigurationError(
+                f"TM_ENVIRONMENT must be one of {sorted(_ENVIRONMENTS)}, got {environment_raw!r}"
+            )
+
+        log_level_raw = (_read(values, "TM_LOG_LEVEL") or _DEFAULT_LOG_LEVEL).upper()
+        if log_level_raw not in _LOG_LEVELS:
+            raise ConfigurationError(
+                f"TM_LOG_LEVEL must be one of {sorted(_LOG_LEVELS)}, got {log_level_raw!r}"
+            )
+
+        engine_id = _read(values, "TM_ENGINE_ID") or _DEFAULT_ENGINE_ID
+        if _ENGINE_ID_PATTERN.fullmatch(engine_id) is None:
+            raise ConfigurationError(f"TM_ENGINE_ID must be {_ENGINE_ID_RULE}")
+
+        return cls(
+            environment=cast(Environment, environment_name),
+            log_level=cast(LogLevel, log_level_raw),
+            engine_id=engine_id,
+            supabase_url=_validate_url("TM_SUPABASE_URL", _read(values, "TM_SUPABASE_URL")),
+            supabase_service_key=Secret.from_value(values.get("TM_SUPABASE_SERVICE_KEY", "")),
+            price_feed_url=_validate_url("TM_PRICE_FEED_URL", _read(values, "TM_PRICE_FEED_URL")),
+            price_feed_token=_optional_secret(values, "TM_PRICE_FEED_TOKEN"),
+        )
+
+
+def is_production_environment(environ: Mapping[str, str] | None = None) -> bool:
+    """Return whether ``TM_ENVIRONMENT`` names production, without validating.
+
+    Used by the entry point to pick a log format when full validation fails, so
+    a configuration error is still emitted as JSON in production.
+    """
+    values = os.environ if environ is None else environ
+    return _read(values, "TM_ENVIRONMENT").lower() == "production"
+
+
+def _read(values: Mapping[str, str], name: str) -> str:
+    """Return a trimmed environment value, or an empty string when unset."""
+    return values.get(name, "").strip()
+
+
+def _optional_secret(values: Mapping[str, str], name: str) -> Secret | None:
+    """Wrap an optional secret, keeping its exact bytes.
+
+    Only a blank (whitespace-only) value counts as absent; the value itself is
+    never trimmed, because a credential's whitespace is part of the credential.
+    """
+    raw = values.get(name, "")
+    if not raw.strip():
+        return None
+    return Secret.from_value(raw)
+
+
+def _validate_url(name: str, value: str) -> str:
+    """Validate an endpoint URL against the documented contract for ``name``."""
+    allowed = _URL_SCHEMES[name]
+    expected = " or ".join(sorted(allowed))
+    parts = urlsplit(value)
+
+    if parts.scheme.lower() not in allowed:
+        raise ConfigurationError(f"{name} must use {expected}; no other scheme is accepted")
+    if not parts.hostname:
+        raise ConfigurationError(f"{name} must include a host")
+    if parts.username or parts.password:
+        raise ConfigurationError(f"{name} must not embed credentials")
+    if parts.fragment:
+        raise ConfigurationError(f"{name} must not contain a fragment")
+    return value

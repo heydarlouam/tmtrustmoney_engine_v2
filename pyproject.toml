@@ -1,0 +1,64 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tmtrustmoney-engine-v2"
+dynamic = ["version"]
+description = "TrustMoney Engine V2 - event-driven trading execution engine (demo trading platform)"
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+license = { text = "Proprietary" }
+authors = [{ name = "TrustMoney" }]
+keywords = ["trading", "engine", "events", "supabase"]
+classifiers = [
+  "Programming Language :: Python :: 3.11",
+  "Typing :: Typed",
+]
+# Runtime dependencies are intentionally empty at initialization time.
+# The price feed client and the Supabase RPC client will declare the exact
+# libraries they need in the phase that implements them (see docs/ROADMAP.md).
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+  "ruff>=0.6",
+  "mypy>=1.11",
+]
+
+[tool.setuptools.dynamic]
+# Single source of the version: tmtrustmoney_engine.__version__.
+version = { attr = "tmtrustmoney_engine.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+# PEP 561 marker so consumers of the package see its inline type information.
+tmtrustmoney_engine = ["py.typed"]
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra --strict-markers --strict-config"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["tmtrustmoney_engine"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+# Sources and tests are both type-checked: test helpers are part of the
+# verification surface, not an untyped afterthought.
+files = ["src", "tests"]
+warn_unreachable = true
