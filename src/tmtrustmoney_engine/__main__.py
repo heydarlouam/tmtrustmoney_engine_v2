@@ -28,7 +28,7 @@ import logging
 import signal
 from typing import Protocol
 
-from tmtrustmoney_engine.app.lifecycle import Application
+from tmtrustmoney_engine.app.composition import build_application
 from tmtrustmoney_engine.config.settings import (
     ConfigurationError,
     Settings,
@@ -96,7 +96,7 @@ async def _run(
     gate: TerminationSignalGate | None = None,
 ) -> int:
     """Run the engine until a termination signal is received, then clean up."""
-    engine = application if application is not None else Application(settings)
+    engine = application if application is not None else build_application(settings)
     signal_gate = gate if gate is not None else TerminationSignalGate()
 
     if gate is None:

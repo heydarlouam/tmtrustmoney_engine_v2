@@ -2,9 +2,9 @@
 
 This document describes the components of TrustMoney Engine V2, their
 responsibilities, their boundaries and how they communicate. It reflects the
-**current** state of the repository: only the foundation (configuration,
-logging, health, lifecycle) is implemented; the trading components are described
-as intended design and marked as planned.
+**current** state of the repository: the foundation (configuration, logging,
+health, lifecycle) and the Supabase integration boundary are implemented; the
+trading components are described as intended design and marked as planned.
 
 ## System context
 
@@ -56,9 +56,13 @@ Startup and shutdown semantics:
 Current state: implemented with component tracking, reverse cleanup and the
 failure semantics above; component wiring is added in later phases.
 
-`__main__.py` is the bootstrap, not a second composition root: it loads
-`Settings`, configures logging, constructs `Application` and owns signal
-handling. Component construction belongs in `app/`.
+`app/composition.py` is the composition root: it builds the health monitor, the
+Supabase client and the `Application`, and it is the only place where
+infrastructure is constructed. Adding a component means adding it there, not in
+the bootstrap.
+
+`__main__.py` is the bootstrap: it loads `Settings`, configures logging, calls
+`build_application(settings)` and owns signal handling. It contains no wiring.
 
 ### Process exit codes
 
@@ -109,7 +113,7 @@ Rules:
 - explicit rounding/quantisation where a value must be rounded;
 - no speculative abstractions — entities are added when their rules are known.
 
-Current state: planned (Phase 2).
+Current state: planned (Phase 4).
 
 ### Market data (`marketdata/`)
 
@@ -198,17 +202,138 @@ Rules: two instances never process the same event; a retried event either
 completes or fails with a reason; recovery relies on idempotent processors
 instead of assuming an interrupted event had no effect.
 
-Current state: planned (Phase 2).
+Current state: planned (Phase 2 continuation) and blocked on the exact
+claim/lease/complete/fail RPC signatures (`DECISIONS.md`, Q-002). Their names are
+registered in `contracts.py` with `arguments_documented=False`.
 
 ### Supabase integration (`integrations/supabase/`)
 
-Typed wrapper around the **existing** RPCs: service-key authentication, exact
-argument shapes, `Decimal` serialised as strings, transport errors translated
-into typed exceptions.
+One centralised boundary around the **existing** RPCs. Four modules, one purpose
+each:
 
-Rules: no schema changes, no new tables, no new RPCs, no arbitrary SQL surface.
+- `contracts.py` — the single registry of RPC names, their authentication
+  context and their confirmed return relation, plus immutable typed request
+  models whose `arguments()` methods are the exact `p_*` mappings. Nothing else
+  in the engine spells an RPC name or builds an argument dictionary.
+- `json_codec.py` — the only JSON codec. It decodes responses with
+  `parse_float=Decimal`, validates the decoded tree (no `float`, string keys
+  only, `NaN`/`Infinity` rejected), and encodes outbound values deterministically
+  with two numeric forms: decimal text for `numeric` arguments, a JSON number for
+  a `Decimal` inside a `jsonb` payload (D-019, D-020).
+- `errors.py` — the error taxonomy, outcome metadata and the one place where an
+  HTTP status is classified.
+- `rpc.py` — `SupabaseClient`: owns one `httpx.AsyncClient`, attaches
+  `apikey`/`Authorization` from the configured service key, posts to
+  `{TM_SUPABASE_URL}/rest/v1/rpc/{name}`, applies timeouts and the retry policy,
+  and reports a `supabase` readiness check.
 
-Current state: planned (Phase 2).
+#### Serialisation
+
+| Value | `numeric` RPC argument | `jsonb` payload | Response |
+| --- | --- | --- | --- |
+| `Decimal` | canonical decimal string (`"1.50"`) | JSON number (`1.50`) | `Decimal` |
+| `int` | JSON number | JSON number | `int` |
+| `str` | JSON string | JSON string | `str` |
+| `bool` / `None` | unchanged | unchanged | unchanged |
+| `float` | rejected | rejected | never produced |
+| `UUID` | canonical text by the request model | rejected (not a JSON type) | n/a |
+
+A `numeric` argument is a string because PostgREST casts it to the declared
+parameter type; a `jsonb` value has no such cast, so a quoted number would change
+the stored type. Neither path uses `float`.
+
+A decoded payload containing a `float` is impossible by construction and is
+treated as a defect; invalid or non-standard JSON in a 2xx response is a
+`SupabaseProtocolError` that is never retried (the mutation may have committed).
+
+#### Authentication boundaries
+
+| Context | RPCs | Called by |
+| --- | --- | --- |
+| User JWT | create order / cancel / close request, withdrawal request, admin transaction decision, admin balance adjustment, deposit request | Flutter Web, directly against Supabase |
+| Engine service role | engine TP/SL close event, liquidation enqueue, claim/lease/complete/fail for every queue | this engine |
+
+`service_role` bypasses row-level security, so it must never stand in for a user.
+`SupabaseClient` therefore refuses any request whose contract requires a user
+context (`SupabaseBoundaryError`) instead of substituting its key. Admin
+authorisation is enforced by the RPC itself, not assumed here. The service key is
+server-side only: it is a `Secret`, is attached only to outbound headers,
+and appears in no log line, exception or payload.
+
+#### Error classification
+
+| Failure | Type | Retryable |
+| --- | --- | --- |
+| 401 | `SupabaseAuthenticationError` | no |
+| 403 | `SupabaseAuthorizationError` | no |
+| 400 / 409 / 422 | `SupabaseValidationError` (validation or business rejection) | no |
+| 404 | `SupabaseNotFoundError` (missing RPC or object) | no |
+| 429 | `SupabaseRateLimitError` | yes |
+| 5xx | `SupabaseServerError` | yes |
+| connect / read / timeout | `SupabaseNetworkError`, `SupabaseTimeoutError` | yes |
+| unparsable 2xx body | `SupabaseProtocolError` | no |
+| unreadable 2xx body (`httpx.DecodingError`) | `SupabaseProtocolError` | no |
+| user-context RPC attempted | `SupabaseBoundaryError` | no |
+
+Two failures are easy to miss because they are not `TransportError`s: a body
+that cannot be decompressed or decoded (`httpx.DecodingError`) and JSON too
+deeply nested for the parser (`RecursionError`, normalised into `JsonCodecError`).
+Both are caught at the boundary and classified as a `SupabaseProtocolError`, so
+no failure leaves the client as a raw `httpx` or interpreter exception.
+
+Messages carry the operation name, HTTP status, PostgREST code and a truncated
+server message; arguments, headers and credentials are never included, so an
+exception can be logged as-is. Only the first 8 KiB of an error response is used
+for classification and messaging; if that cut leaves invalid JSON, the leading
+`code` and `message` fields are recovered textually so the diagnosis survives.
+
+Every error also carries the outcome metadata:
+
+- `attempts` — HTTP attempts actually made (`0` when nothing was sent);
+- `possibly_committed` — the database may have committed without confirmation:
+  a timeout or transport error after the request could have been written, a 5xx
+  or unexpected 3xx, or a 2xx whose body could not be decoded (malformed JSON,
+  nested too deeply, or an undecodable compressed body). Statuses that reject the
+  request (400, 401, 403, 404, 409, 422, 429) are not marked;
+- `requires_reconciliation` — shorthand for `possibly_committed`: resolve by the
+  durable request id, never by generating a new one.
+
+#### Retry policy
+
+Three attempts with exponential backoff, and only when **all** of: the error is
+classified retryable, the request is marked `retry_safe`, and the request's
+declared durable id is a non-nil UUID **and** is the exact value serialised as
+`p_request_id`. The check is structural and bound to the wire: a request that
+claims retry safety without an id, or whose attribute differs from the argument
+it sends, is never retried. The body is serialised once, so the request id and
+every other byte are identical on every attempt (D-018). A `Retry-After` integer header on a 429 replaces the backoff
+for that attempt (capped at 30 s); absent, invalid or HTTP-date forms fall back to
+normal backoff. A transport failure retries; a received-but-uninterpretable
+success does not, because the mutation may already have committed (D-014).
+
+Idempotency itself is a database property, and it is documented as identity-only:
+both engine mutations return the existing event for a known `request_id`, while
+`enqueue_liquidation_v2` does not compare the stored payload with the new one
+(D-021).
+
+#### Readiness
+
+Startup performs no network I/O, so bad credentials do not prevent the process
+from booting. Every call reports into the `supabase` health check: a pass on a
+decodable success, a failure (with a secret-free reason) on any failure,
+including an undecodable success. `check_health()` offers an explicit probe of
+the REST root.
+
+This check proves **connectivity and service-role authentication only**. It does
+not prove event-processing readiness: Phase 2 starts no workers and claims no
+events, so `ready` here means "Supabase reachable and authenticated", and that is
+all it means until processing checks are added with the pipeline.
+
+Rules: no schema changes, no new tables, no new RPCs, no arbitrary SQL surface,
+no second HTTP path for individual features.
+
+Current state: implemented and unit-tested against mocked transports (Phase 2).
+No engine processing RPC is callable yet; see `DECISIONS.md`, Q-002.
 
 ### Health and diagnostics (`health/`)
 
@@ -231,7 +356,9 @@ Each check result carries its name, outcome, optional reason and timestamp. Reas
 are diagnostic text and must not contain secrets.
 
 Current state: implemented (states, degradation, readiness, per-check results).
-Real checks are registered as the components that own them land.
+The `supabase` check is declared as required and reported by `SupabaseClient`
+after each round trip. Other checks are registered as the components that own
+them land; until then the engine is running but not ready, which is accurate.
 
 ### Logging (`logging/`)
 
@@ -255,7 +382,7 @@ orders       ──▶ domain, state, financial, events
 financial    ──▶ domain, events
 liquidation  ──▶ domain, state
 events       ──▶ domain
-integrations ──▶ domain, events, financial, liquidation   (implements their ports)
+integrations ──▶ config, health, domain, events, financial, liquidation
 app          ──▶ all of the above (wiring only)
 ```
 
@@ -266,7 +393,8 @@ Arrows mean "may import". Rules that keep the graph acyclic:
 - processors never import `integrations/`: they depend on a port that their own
   package owns and receives an implementation through constructor parameters;
 - adapters in `integrations/supabase/` implement those ports and are the only
-  modules that know a concrete client;
+  modules that know a concrete client; they may read validated `config` and
+  report into `health`, and they import no processor;
 - only `app/` composes everything.
 
 `tests/unit/test_architecture.py` parses the sources and fails if a layer
@@ -286,8 +414,11 @@ The processor depends on that protocol only; the concrete Supabase adapter is
 constructed in `app/`. This keeps financial rules testable without a Supabase
 client and prevents the graph from collapsing into processor → concrete client.
 
-No port, RPC client or business rule is implemented in Phase 1: this section
-fixes ownership so the later phases cannot disagree about it.
+Phase 2 implements the RPC boundary itself (`integrations/supabase/`), not the
+per-capability ports: those are added together with the processor that consumes
+them (`financial` in Phase 5, `events` and `liquidation` in Phases 2b/6), so no
+speculative interface is written before its rules are known. The ownership table
+above is the contract; the boundary module is the single adapter underneath it.
 
 ## End-to-end flow (target design)
 

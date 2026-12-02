@@ -7,11 +7,14 @@ calculation must behave exactly like a real one: no simulated prices, no
 fabricated fills, no "close enough" float math. This repository holds the Python
 engine only.
 
-> **Status: initialization (Phase 1).** The project structure, configuration,
-> logging, health model, lifecycle and entry point exist and are tested,
-> including partial-startup failure, reverse cleanup, shutdown escalation and
-> configuration validation. No trading, order, financial or liquidation logic is
-> implemented yet. See [docs/ROADMAP.md](docs/ROADMAP.md) for the current state.
+> **Status: Supabase integration (Phase 2).** The foundation exists and is
+> tested (configuration, logging, six-state health, lifecycle, entry point), and
+> so does the Supabase boundary: confirmed RPC contracts, a typed client with
+> classified errors, bounded timeouts and idempotent retries, service-role
+> credential handling, and the refusal to invoke user-context RPCs. No trading,
+> order, financial or liquidation logic is implemented yet, and the event
+> pipeline is blocked on unconfirmed RPC signatures. See
+> [docs/ROADMAP.md](docs/ROADMAP.md) for the current state.
 
 ## Architecture in one paragraph
 
@@ -52,6 +55,7 @@ tmtrustmoney_engine_v2/
 ├── src/tmtrustmoney_engine/
 │   ├── __main__.py             # entry point: config → logging → lifecycle
 │   ├── app/lifecycle.py        # start-up/shutdown orchestration
+│   ├── app/composition.py      # runtime wiring (health monitor + client)
 │   ├── config/settings.py      # immutable validated settings
 │   ├── config/secrets.py       # redacting secret value type
 │   ├── domain/models.py        # pure domain entities (planned)
@@ -60,12 +64,15 @@ tmtrustmoney_engine_v2/
 │   ├── orders/processor.py     # order processing (planned)
 │   ├── financial/processor.py  # financial event processing (planned)
 │   ├── liquidation/processor.py# liquidation processing (planned)
-│   ├── integrations/supabase/  # RPC client (planned)
+│   ├── integrations/supabase/
+│   │   ├── contracts.py        # RPC names, auth contexts, typed requests
+│   │   ├── errors.py           # error taxonomy and classification
+│   │   └── rpc.py              # single RPC boundary + client lifecycle
 │   ├── events/                 # claiming, leases, retries, recovery (planned)
 │   ├── health/monitor.py       # lifecycle state and readiness checks
 │   └── logging/setup.py        # root logger configuration
 └── tests/
-    └── unit/                   # unit tests for the implemented foundation
+    └── unit/                   # tests for the foundation and the Supabase boundary
 ```
 
 Each module's docstring states its responsibility, its constraints, and whether
@@ -76,7 +83,8 @@ it is implemented or planned.
 - Python **3.11** (3.11.x; the package declares `>=3.11,<3.12`)
 - `pip` (any recent version) and a virtual environment
 
-No runtime third-party dependency is declared at initialization time.
+One runtime dependency: `httpx` (async HTTP transport for the Supabase RPC
+boundary; see [docs/DECISIONS.md](docs/DECISIONS.md), D-016).
 
 ## Setup
 
@@ -125,7 +133,7 @@ shutdown that is not completing and exits with code `5`.
 | `TM_LOG_LEVEL` | no | `INFO` | Standard level name | Log level |
 | `TM_ENGINE_ID` | no | `engine-1` | 1-64 chars, letter/digit first, then letters, digits, `.`, `_`, `-` | Identity of this engine instance; owns claims and leases |
 | `TM_SUPABASE_URL` | yes | — | `https` only, host required, no credentials, no fragment | Supabase project URL |
-| `TM_SUPABASE_SERVICE_KEY` | yes | — | Non-blank; used exactly as provided | Server-side service role key (never exposed to clients) |
+| `TM_SUPABASE_SERVICE_KEY` | yes | — | Non-blank, no line breaks; used exactly as provided | Server-side service role key (never exposed to clients) |
 | `TM_PRICE_FEED_URL` | yes | — | `ws` or `wss` only, host required, no credentials, no fragment | WebSocket endpoint of the existing price feed worker |
 | `TM_PRICE_FEED_TOKEN` | no | — | Blank means absent; otherwise used exactly as provided | Optional bearer token for the price feed worker |
 
@@ -134,6 +142,45 @@ never committed: `.env.example` contains placeholders only, and credentials are
 wrapped in `config/secrets.py:Secret`, which redacts them from `repr`, `str`,
 formatting and `dataclasses.asdict`. The real value is available only through an
 explicit `reveal()` call.
+
+## Supabase integration
+
+The engine talks to Supabase through exactly one module
+(`integrations/supabase/`). It uses the **existing** RPCs only: no schema
+changes, no new tables, no migrations, no arbitrary SQL.
+
+- **Contracts are centralised.** `contracts.py` holds the RPC names, their
+  authentication context and their confirmed return relation, plus immutable
+  typed request models whose argument mappings are the exact `p_*` shapes.
+  `Decimal` is serialised as a decimal string, `UUID` as canonical text, and
+  `float` is rejected.
+- **Two authentication contexts.** User-facing request RPCs (order, cancel,
+  close, withdrawal, deposit, admin decisions) require an authenticated user's
+  JWT and are called by Flutter directly. The engine calls only service-role
+  operations (automatic TP/SL events, liquidation enqueue, and later claiming,
+  leases and completion). It refuses user-context RPCs rather than standing in
+  for a user, and it never assumes admin rights.
+- **Errors are classified once** into authentication, authorization, validation
+  or business rejection, not found, timeout, network, server, rate limit,
+  protocol and boundary failures, each with a fixed retryability.
+- **Numbers stay exact.** Responses are decoded so JSON numbers become
+  `Decimal`, never `float`; `numeric` arguments are sent as decimal strings and
+  a `Decimal` inside a `jsonb` payload is sent as a JSON number.
+- **Retries are safe or absent.** A call is retried only when the failure proved
+  nothing was applied, the request is retry-safe and a durable `p_request_id` is
+  present, preserved byte-identically across attempts. An uninterpretable
+  success is never retried.
+- **Outcomes are honest.** Errors report how many attempts were made and whether
+  the operation may have committed (`requires_reconciliation`); such an outcome
+  is resolved by its request id, never by replaying with a new one.
+- **Readiness is earned.** Startup performs no network I/O; a successful round
+  trip reports the `supabase` check healthy. Until that happens the engine runs
+  but is not ready. That check proves connectivity and service-role
+  authentication only — not event-processing readiness, since Phase 2 starts no
+  workers.
+
+The service key is server-side only. It is wrapped in `Secret`, attached only to
+outbound headers, and never appears in logs, exceptions, payloads or client code.
 
 ## Health and readiness
 
@@ -159,6 +206,9 @@ passes again. `failed` is terminal for the run.
 - Supabase is the financial source of truth; in-memory state is derived and
   disposable. A financial mutation counts only after its atomic Supabase RPC
   succeeds; RAM is never updated optimistically before that point.
+- RPC calls go through `integrations/supabase/` only. A new RPC is added to the
+  contract registry (with its auth context) before anything may call it, and a
+  retry never changes the request id.
 - Liquidation is one atomic account-level operation committed through
   `complete_liquidation_event_v2`; it is never split into independent normal
   close-order events.

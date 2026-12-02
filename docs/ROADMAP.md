@@ -35,18 +35,50 @@ Phase 1; their import smoke test is not a behavioural test.
 
 No trading, financial or liquidation logic is part of Phase 1.
 
-## Phase 2 — Supabase integration and event pipeline — **Planned**
+## Phase 2 — Supabase integration and RPC contracts — **Done**
 
-- [ ] Typed Supabase RPC client (service-key auth, `Decimal`-safe serialisation)
+- [x] Central RPC contract registry: exact names, authentication context and
+      confirmed return relation for every request RPC
+- [x] Typed, immutable request models with exact `p_*` argument mappings;
+      `Decimal` as decimal strings, `UUID` as canonical text, `float` rejected
+- [x] Supabase client lifecycle: one `httpx.AsyncClient`, started by the
+      application and closed on shutdown
+- [x] Service-role headers built from `Secret` configuration; never logged
+- [x] Authentication boundary: user-context RPCs are refused by the engine
+- [x] Structured error classification (auth, authorization, validation, not
+      found, timeout, network, 5xx, rate limit, protocol, boundary)
+- [x] Bounded timeout, cancellation passthrough and retry only for retry-safe
+      requests with an unchanged `p_request_id`
+- [x] Response decoding preserves decimal precision: JSON numbers become
+      `Decimal` (never `float`), integers stay integers, non-standard constants
+      are rejected
+- [x] Serialisation policy split: `numeric` arguments as decimal strings,
+      `jsonb` decimals as JSON numbers, deterministic hand-written encoder
+- [x] Structural retry guard: a retry-safe request without an extractable
+      durable id is never retried
+- [x] Ambiguous-outcome metadata (`attempts`, `possibly_committed`,
+      `requires_reconciliation`) and documented reconciliation by request id
+- [x] Protocol failures recorded in health and logged as structured failures;
+      per-call timeout validation; error bodies bounded to 8 KiB
+- [x] `Retry-After` honoured on 429 with a 30 s cap, exponential backoff
+      otherwise
+- [x] `supabase` readiness check reported into the health monitor; composition
+      root wiring in `app/composition.py` enforces the monitor relationship
+- [x] Unit tests against mocked transports (no network, no live credentials)
+- [x] Documentation of the confirmed RPC contracts, idempotency limits,
+      boundaries, serialisation policy and retry policy
+
+### Phase 2 continuation — Event pipeline — **Blocked**
+
 - [ ] Event claiming with `TM_ENGINE_ID` ownership and batch size limits
 - [ ] Lease acquisition, extension and expiry handling
 - [ ] Acknowledgement, typed failure recording, bounded retry with backoff
 - [ ] Expired-lease recovery on start-up and periodically
-- [ ] Queue health checks registered with the health monitor
-- [ ] Document the exact existing RPC names and argument shapes used
 
-Blocked by: confirmation of the existing RPC names, argument shapes and event
-table/queue contract (see `DECISIONS.md` open questions).
+Blocked by: the exact argument and return shapes of the claim/complete/renew/fail
+RPCs, plus event table columns, lease duration, maximum attempts and backoff
+schedule (`DECISIONS.md`, Q-002). Their names are registered but deliberately
+not modelled, so they cannot be called by guesswork.
 
 ## Phase 3 — Price feed and market state — **Planned**
 

@@ -83,6 +83,20 @@ values.
 - Tests must not contain fake prices, simulated fills or invented financial
   results; test the calculation or contract directly.
 - Use `Decimal` in any test that touches money — never `float`.
+- Supabase tests use `httpx.MockTransport` (or a monkeypatched
+  `httpx.AsyncClient`) and never a live project: no network, no credentials, no
+  writes. Assert the outbound contract (URL, method, `apikey`/`Authorization`
+  presence, exact JSON body) and the classified outcome, not only the return
+  value. The service key must never appear in captured logs or exception text.
+- Tests for the client cover success, retry-and-recover, exhausted retry budget,
+  non-retryable rejections, timeout, network failure, malformed success,
+  cancellation, start/stop/idempotent stop and the user-context boundary.
+- Payload tests assert JSON *types*, not just values: a `Decimal` in a `jsonb`
+  payload must appear as an unquoted JSON number, a decimal string must stay
+  quoted, and a decoded numeric field must be a `Decimal`. Numeric type
+  regressions are the failure mode this boundary exists to prevent.
+- Go through `integrations/supabase/json_codec.py` for encoding and decoding in
+  tests as well: it is the specification of both directions.
 
 ## Code style
 
@@ -123,6 +137,24 @@ values.
    or placeholder financial results to make a feature look complete.
 9. **Scope.** Do not add tables, RPCs, migrations or worker changes as part of
    engine work; raise an open question in `DECISIONS.md` instead.
+10. **Supabase boundary.** All RPC access goes through
+    `integrations/supabase/`. Add a new RPC by registering its name, auth context
+    and return relation in `contracts.py` and adding a typed request model — never
+    by building a URL or argument dict at the call site, and never by guessing a
+    signature from an RPC name. User-context RPCs are documentation models only;
+    the engine must not call them. Retries belong to the client and require a
+    retryable classification, `retry_safe`, and a non-nil durable request id that
+    is also the exact `p_request_id` serialised into the body; never generate a
+    new request id for a retry of the same operation, and treat
+    `possibly_committed` as "reconcile by that id". Never catch
+    `httpx.TransportError` alone at the boundary: response decoding failures
+    (`httpx.DecodingError`) are recorded separately and are ambiguous.
+11. **JSON.** Never call `Response.json()`; use `json_codec.decode_json`, which
+    yields `Decimal` for numbers. Never serialise a financial value through
+    `float`. A `Decimal` in a `numeric` argument is decimal text; a `Decimal` in
+    a `jsonb` payload is a JSON number (D-020). Object keys are strings only.
+    Keep codec failures typed: a nesting or cycle `RecursionError` must surface
+    as `JsonCodecError`, not leak out of the codec.
 
 ## Documentation duties
 

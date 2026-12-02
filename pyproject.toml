@@ -15,10 +15,10 @@ classifiers = [
   "Programming Language :: Python :: 3.11",
   "Typing :: Typed",
 ]
-# Runtime dependencies are intentionally empty at initialization time.
-# The price feed client and the Supabase RPC client will declare the exact
-# libraries they need in the phase that implements them (see docs/ROADMAP.md).
-dependencies = []
+# One runtime dependency: the async HTTP transport for the Supabase RPC
+# boundary (see docs/DECISIONS.md, D-016). The price feed client declares its
+# own library in Phase 3.
+dependencies = ["httpx>=0.27,<1.0"]
 
 [project.optional-dependencies]
 dev = [

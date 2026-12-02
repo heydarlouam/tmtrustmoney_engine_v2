@@ -25,8 +25,9 @@ ALLOWED_IMPORTS: dict[str, frozenset[str]] = {
     "liquidation": frozenset({"domain", "state"}),
     "events": frozenset({"domain"}),
     # Adapters implement the ports owned by the consuming layers and are wired
-    # only in the application composition root.
-    "integrations": frozenset({"domain", "events", "financial", "liquidation"}),
+    # only in the application composition root. They may read validated
+    # configuration and report into the health monitor.
+    "integrations": frozenset({"config", "health", "domain", "events", "financial", "liquidation"}),
     "app": frozenset(
         {
             "config",

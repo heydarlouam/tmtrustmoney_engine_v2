@@ -42,7 +42,8 @@ and supply-chain cost.
 
 **Constraint:** a phase that needs a library (WebSocket client, Supabase client)
 adds it in that phase, with the version bound and the reason documented here or
-in its module docstring.
+in its module docstring. Phase 2 added `httpx` for the Supabase boundary; see
+D-016. The price feed client adds its own dependency in Phase 3.
 
 ## D-004 — `Decimal` for all money and trading math; `float` is forbidden
 
@@ -166,10 +167,11 @@ commit point, and a crash mid-way would leave a partially liquidated account
 with no authoritative outcome.
 
 **Constraint:** no per-position or per-order liquidation path is permitted.
-A failed or ambiguous RPC call means no liquidation has occurred and the event
-remains eligible for the established retry/failure handling. Margin thresholds,
-partial-vs-full policy and ordering stay open (Q-004); the execution mechanism
-does not.
+A failed or ambiguous RPC call means the liquidation has **not been confirmed**,
+not that it definitely did not happen: commit is confirmed only by RPC success,
+and an ambiguous outcome is reconciled by the durable request id (D-014, D-021).
+Margin thresholds, partial-vs-full policy and ordering stay open (Q-004); the
+execution mechanism does not.
 
 ## D-014 — An RPC success is the only financial commit point
 
@@ -177,9 +179,12 @@ does not.
 operation is successful only after the relevant atomic RPC succeeds:
 
 - engine RAM is never mutated optimistically before that point;
-- an RPC failure means the operation has not committed;
-- a failed operation remains eligible for the established retry/failure
-  handling rather than being treated as applied;
+- an RPC failure means **commit has not been confirmed**, not that the operation
+  definitely did not happen. A timeout, a 5xx or an undecodable 2xx may occur
+  after the database committed; such an outcome is reconciled by the durable
+  request id rather than assumed failed;
+- a failed or ambiguous operation is not treated as applied and is not replayed
+  with a freshly generated id;
 - durable event identity is passed into the RPC so replaying the same event
   cannot apply its effect twice.
 
@@ -190,7 +195,9 @@ and makes "did this commit?" unanswerable after a crash or timeout.
 **Constraint:** processors apply effects through their port in one atomic call,
 read back authoritative values when they need them, and never treat a failed or
 timed-out call as success. Idempotency is keyed by the durable event identity,
-not by in-memory bookkeeping.
+not by in-memory bookkeeping. Every boundary error reports `attempts` and
+`possibly_committed`; when `requires_reconciliation` is true, the processor
+resolves the outcome by that id instead of inventing a new one.
 
 ## D-015 — Health is a six-state model with explicit readiness
 
@@ -208,6 +215,157 @@ an optional reason and timestamp; a failing required check degrades the state
 automatically, and `failed` is terminal for the run. Reasons are diagnostic text
 and must not contain secrets.
 
+## D-016 — One async HTTP boundary (`httpx`), not a Supabase SDK
+
+**Decision:** the Supabase integration is built directly on `httpx`
+(`httpx>=0.27,<1.0`), the single runtime dependency added in Phase 2, behind
+`integrations/supabase/`. The Supabase Python SDK is not used.
+
+**Why:** the engine needs exactly one thing from Supabase — an authenticated
+`POST /rest/v1/rpc/{name}` with deterministic JSON and a bounded timeout. The SDK
+adds its own sync clients, auth/session management and transitive dependencies
+for behaviour this process must control itself (retry classification, timeout,
+shutdown, credential handling). Direct `httpx` also keeps `Decimal` serialisation
+and error translation in one place instead of wrapping someone else's
+abstraction. `httpx` is async-native, so the client fits the existing asyncio
+lifecycle and closes cleanly on shutdown.
+
+**Constraint:** no business module imports `httpx`. Only
+`integrations/supabase/rpc.py` knows a concrete client, and every RPC name, URL
+and argument mapping lives in `integrations/supabase/contracts.py`. If a later
+phase needs a second transport (the price feed WebSocket), it declares its own
+dependency and its own adapter; the Supabase boundary is not generalised into a
+"provider" abstraction.
+
+## D-017 — The engine never invokes user-context RPCs
+
+**Decision:** the RPC contracts are split by authentication context.
+`RpcAuthContext.USER` covers the request RPCs Supabase authorises from an
+authenticated user's JWT (`create_order_request_v2`,
+`create_cancel_order_request_v2`, `create_close_order_request_v2`,
+`create_withdrawal_request_v2`, `create_admin_transaction_decision_v2`,
+`create_admin_balance_adjustment_v2`, `create_deposit_request_v2`). The engine
+holds no user token and `SupabaseClient` rejects these requests with
+`SupabaseBoundaryError` before any HTTP call is made. `RpcAuthContext.ENGINE`
+covers the service-role operations the engine does perform: automatic TP/SL event
+creation, liquidation enqueue, and event claiming/leases/completion/failure.
+
+**Why:** `service_role` bypasses row-level security. Using it to stand in for a
+user would let the engine act as any account and would silently turn a user
+operation into an unaudited one. The user-facing RPCs are called by Flutter
+directly; the engine's job starts at the durable event those calls enqueue.
+
+**Constraint:** do not add a "deputy user" mode, do not accept a client-supplied
+user id to impersonate, and do not assume admin rights: admin authorisation is
+enforced inside `create_admin_transaction_decision_v2` by an active profile with
+role `admin`. The service key is server-side only and never appears in Flutter
+code, logs, exceptions or request payloads.
+
+## D-018 — Errors are classified once; only proven-nothing-applied failures retry
+
+**Decision:** every failure crossing the Supabase boundary becomes a
+`SupabaseError` subclass with a fixed `retryable` classification (see
+`ARCHITECTURE.md`): authentication (401), authorization (403), validation or
+business rejection (400/409/422), not found (404) and the user-context boundary
+are non-retryable; timeout, network, 5xx and 429 are retryable. A malformed
+successful response is a non-retryable `SupabaseProtocolError`.
+
+Retries are bounded (three attempts, exponential backoff) and additionally
+require **all** of: a transient classification, `retry_safe` on the request, and
+a durable identifier that is proven to be on the wire — the request's declared
+`request_id` must be a non-nil UUID and exactly the value serialised as
+`p_request_id`. The condition is structural and bound to the serialised
+arguments, so a request that forgets to carry an id, declares a different one,
+or sends a missing or malformed one is never retried, even if it claims to be
+retry-safe (D-021). The request body is serialised once and reused, so the
+request id and every other argument are byte-identical on every attempt.
+A 429 may carry a validated `Retry-After` (integer seconds, capped at 30); it
+replaces the backoff for that attempt, and normal backoff applies when the
+header is absent, invalid or in HTTP-date form. A response that arrived but
+could not be interpreted is never retried: that includes a body that cannot be
+decompressed or decoded, which is an ambiguous `SupabaseProtocolError` and is
+reported to health and the failure log like any other classified failure.
+
+**Why:** a retry is only safe when it cannot apply an effect twice. Timeouts and
+5xx before commit are ambiguous in the same way, but they are the only failures
+where a retry with the same request id is the established recovery path; a
+parsed-but-invalid success is not, so it must be reconciled instead. Classifying
+once keeps processors free of HTTP knowledge and stops each of them from
+inventing its own retry rules.
+
+**Constraint:** processors decide *what* an error means for the event; the client
+decides *whether* it may be attempted again. No processor may bypass the client
+to retry on its own, and no code may generate a fresh request id for a retry of
+the same logical operation. A failed call has no confirmed effect (D-014); an
+ambiguous one must be reconciled by request id, and only diagnostics (HTTP
+status, PostgREST code, truncated message) are reported — never the request
+arguments or credentials.
+
+## D-019 — JSON numbers decode as `Decimal`, never `float`
+
+**Decision:** RPC responses are decoded with `json.loads(...,
+parse_float=Decimal)` and the result is validated against the engine's JSON
+value types (`None`, `bool`, `int`, `Decimal`, `str`, list, string-keyed object).
+Integers stay `int`, strings stay `str`, booleans and null are unchanged, nested
+values are validated recursively, and the non-standard constants `NaN`,
+`Infinity` and `-Infinity` are rejected. A `cast()` is never the only defence.
+
+**Why:** PostgREST returns PostgreSQL `numeric` columns as JSON numbers; the
+stdlib default would turn every price, size and amount into a Python `float`,
+breaking D-004 before any calculation and losing precision irrecoverably.
+
+**Constraint:** `integrations/supabase/json_codec.py` is the only decoder; no
+module calls `httpx.Response.json()`. A decoded `float` is a defect, not a value
+to coerce. Non-streaming result decoding is accepted for now; streaming is
+deferred until a caller needs it. Every codec failure is a `JsonCodecError`:
+a document or outbound payload too deeply nested for the interpreter (where
+Python raises `RecursionError`) and a cyclic outbound payload are normalised
+into it, so the RPC boundary never receives a raw interpreter exception. No
+arbitrary depth limit is imposed; the interpreter's limit is the bound.
+
+## D-020 — Numeric arguments are decimal strings; JSONB decimals are JSON numbers
+
+**Decision:** two numeric serialisations, one encoder:
+
+- a PostgreSQL `numeric` RPC argument (`p_amount`, `p_size`, `p_delta`, prices)
+  is a canonical decimal **string** (`decimal_text`: no exponent, trailing zeros
+  kept);
+- a `Decimal` inside a `jsonb` payload (`p_payload`) stays a `Decimal` and is
+  encoded as a JSON **number**, never as a quoted string.
+
+**Why:** PostgREST casts a JSON string to the declared parameter type, so text
+is correct and precision-safe for `numeric`. `jsonb` has no such cast: a quoted
+number would be stored as a string and change the stored type for every
+consumer. Both forms avoid `float`, so neither passes through binary floating
+point.
+
+**Constraint:** payloads are normalised (Decimal kept, `float` rejected at every
+depth, object keys must be strings, unsupported types rejected) and the encoder
+is hand-written and deterministic — `json.dumps` alone cannot emit a `Decimal`
+as a number without going through `float`. Adding a JSONB field never relaxes
+this: the value's JSON type is part of its meaning.
+
+## D-021 — Confirmed idempotency of the engine mutations, and its limit
+
+**Decision:** both implemented engine mutations look up an existing event by
+`request_id`: `create_engine_close_order_event_v2` checks for an existing event
+and validates the order id and close reason; `enqueue_liquidation_v2` checks for
+an existing event and validates the account id before returning it. A retry with
+the same `p_request_id` therefore returns the existing event instead of creating
+a second one, which is what makes the bounded retry in D-018 safe.
+
+**Limit:** `enqueue_liquidation_v2` does **not** compare the stored event's
+payload with the incoming payload. Reusing a request id with a *different*
+payload returns the stored event and silently ignores the difference. The
+database therefore provides identity idempotency, **not** payload-equivalence
+validation. The client prevents this by serialising the request once and reusing
+the same bytes, but that is a client guarantee, not a database one.
+
+**Constraint:** a retry must reuse the same request object and id; never build a
+second `EnqueueLiquidation` for the same operation with a new payload. Only the
+`enqueue_liquidation_v2` signature is confirmed — the structure of `p_payload`
+itself is not (Q-006), so no schema may be assumed from it.
+
 ## Open questions
 
 ### Q-001 — Dependency pinning strategy
@@ -215,11 +373,41 @@ and must not contain secrets.
 Should runtime dependencies be pinned exactly (lockfile) once the Supabase and
 WebSocket clients are added? Current state: version ranges only, no lockfile.
 
-### Q-002 — Exact Supabase RPC and queue contract
+### Q-002 — Engine event-processing RPC signatures and queue contract
 
-The existing RPC names, argument shapes, event table columns, lease duration,
-maximum attempts and backoff schedule must be confirmed before Phase 2. Until
-then the event pipeline stays unimplemented.
+Resolved for the request RPCs: the names, argument lists, return relations and
+authorisation contexts of the order, financial, deposit, engine TP/SL and
+liquidation-enqueue RPCs are confirmed and modelled in
+`integrations/supabase/contracts.py`.
+
+Still open, and therefore still unimplemented: the exact argument lists and
+return shapes of `claim_order_events_v2`, `complete_order_event_v2`,
+`complete_pending_order_v2`, `renew_order_event_lease_v2`,
+`fail_order_event_v2`, `claim_financial_events_v2`,
+`complete_financial_event_v2`, `renew_financial_event_lease_v2`,
+`fail_financial_event_v2`, `claim_liquidation_events_v2`,
+`complete_liquidation_event_v2`, `renew_liquidation_event_lease_v2` and
+`fail_liquidation_event_v2`; plus event table columns, lease duration, maximum
+attempts and the backoff schedule. Their names are registered with
+`arguments_documented=False`, so no request model exists for them. The event
+pipeline stays unimplemented until these are confirmed.
+
+### Q-005 — Optional numeric arguments of `create_order_request_v2`
+
+`p_pending_price`, `p_take_profit` and `p_stop_loss` are modelled as nullable:
+`None` is sent as JSON `null` when a value does not apply (for example a market
+order). Confirm whether the function expects explicit nulls or omitted keys
+before the engine ever needs to construct this request; the engine does not call
+it today, so nothing depends on the answer yet.
+
+### Q-006 — Liquidation payload structure
+
+`enqueue_liquidation_v2` is confirmed only at its signature (`p_request_id`,
+`p_account_id`, `p_payload jsonb`). The keys, numeric representation and nesting
+of the payload are unconfirmed: the engine serialises a `Decimal` there as a
+JSON number (D-020) without asserting any schema, and the database does not
+compare the payload on an idempotent replay (D-021). Confirm the structure and
+the expected JSON types before Phase 6 constructs a payload.
 
 ### Q-003 — Price feed wire format
 

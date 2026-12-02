@@ -225,6 +225,8 @@ def test_entry_point_shuts_down_cleanly_on_signal(signal_number: int) -> None:
     output = _run_entry_point_then(signal_number)
 
     assert "engine starting" in output
+    assert "supabase client started" in output
     assert "engine stopping" in output
+    assert "supabase client stopped" in output
     assert "engine stopped" in output
     assert "subprocess-secret-key" not in output

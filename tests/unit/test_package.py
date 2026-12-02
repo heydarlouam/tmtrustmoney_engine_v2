@@ -28,6 +28,7 @@ SUBPACKAGES = [
 
 MODULES = [
     "tmtrustmoney_engine.__main__",
+    "tmtrustmoney_engine.app.composition",
     "tmtrustmoney_engine.app.lifecycle",
     "tmtrustmoney_engine.config.secrets",
     "tmtrustmoney_engine.config.settings",
@@ -36,6 +37,9 @@ MODULES = [
     "tmtrustmoney_engine.events.recovery",
     "tmtrustmoney_engine.financial.processor",
     "tmtrustmoney_engine.health.monitor",
+    "tmtrustmoney_engine.integrations.supabase.contracts",
+    "tmtrustmoney_engine.integrations.supabase.errors",
+    "tmtrustmoney_engine.integrations.supabase.json_codec",
     "tmtrustmoney_engine.integrations.supabase.rpc",
     "tmtrustmoney_engine.liquidation.processor",
     "tmtrustmoney_engine.logging.setup",

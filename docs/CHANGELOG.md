@@ -9,6 +9,151 @@ in `ROADMAP.md`, not here.
 
 ## [Unreleased]
 
+### Phase 2 — final targeted remediation
+
+Closes the three Important findings of the independent final review. No trading,
+order, financial or liquidation logic was implemented, no Supabase object was
+touched, and no live project was contacted.
+
+#### Fixed
+
+- **An unreadable response body is classified.** `httpx.DecodingError` is a
+  `RequestError`, not a `TransportError`, and used to escape the boundary. It is
+  now caught, raised as a `SupabaseProtocolError` with `attempts`,
+  `possibly_committed=True` and `requires_reconciliation=True`, recorded in
+  health, logged and never retried. The health probe classifies it too, without
+  claiming a commit (a probe commits nothing).
+- **Deeply nested JSON is a codec/protocol failure.** A parser `RecursionError`
+  is normalised into `JsonCodecError`, so the RPC client treats it like any other
+  malformed 2xx: protocol error, health failure, structured log, no retry. Cyclic
+  and extremely deep outbound payloads fail with `JsonCodecError` instead of
+  leaking `RecursionError`. No arbitrary depth cap was added; the interpreter's
+  limit remains the bound and is documented.
+- **Retry safety is bound to the id actually sent.** A request is retried only
+  when its declared `request_id` is a non-nil UUID and is exactly the
+  `p_request_id` serialised into the body. Nil ids, ids absent from the wire,
+  mismatched ids and missing/malformed wire ids are never retried; matching ids
+  still retry with byte-identical bodies. `RpcResult.request_id` reports the wire
+  id.
+
+#### Added
+
+- Regression tests for a broken compressed response (call and health probe),
+  deeply nested response JSON end-to-end, cyclic and deeply nested outbound
+  payloads, and the nil/absent/mismatched/malformed wire-id cases.
+
+### Phase 2 — review remediation
+
+Corrects the findings of the read-only Phase 2 review. No trading, order,
+financial or liquidation logic was implemented, no Supabase object was touched,
+and no live project was contacted.
+
+#### Fixed
+
+- **Response numbers no longer become `float`.** Responses are decoded with
+  `parse_float=Decimal` and validated recursively (integers stay `int`, strings
+  stay `str`, booleans/null unchanged, `NaN`/`Infinity` rejected), so a PostgREST
+  `numeric` cannot lose precision on the way in (D-019).
+- **JSONB decimals are JSON numbers.** The two serialisation concepts are now
+  explicit: `numeric` arguments are canonical decimal strings, `jsonb` decimals
+  are unquoted JSON numbers, through one deterministic hand-written encoder
+  (D-020).
+- **Structural retry guard.** A request marked retry-safe is retried only when a
+  durable request identifier can be extracted; one without an id is never
+  retried. The body is serialised once and reused byte-for-byte.
+- **Honest ambiguous outcomes.** Every boundary error carries `attempts` and
+  `possibly_committed`, plus `requires_reconciliation`; timeouts after a send, a
+  5xx and an undecodable 2xx are conservatively marked as possibly committed.
+  D-014 now says a failure means commit is unconfirmed, not absent.
+- **Protocol failures reach health and the failure log.** An undecodable 2xx
+  records the `supabase` health failure, emits the structured RPC failure and is
+  never retried.
+- **Timeout validation.** Zero, negative, `NaN` and infinite timeouts are
+  rejected at construction and per call (`httpx` would treat `0` as no timeout).
+- **Bounded error bodies.** Only the first 8 KiB of an error response is parsed
+  or reported; if truncation leaves invalid JSON, the leading PostgREST `code`
+  and `message` are recovered textually.
+- **`Retry-After`.** A valid integer header on a 429 replaces the backoff for that
+  attempt (capped at 30 s); absent or invalid values fall back to exponential
+  backoff.
+- **Smaller cleanups.** The module docstring no longer says the body is rebuilt
+  per attempt; the duplicated `RpcRequest.contract` accessor is removed in favour
+  of `contract_for`; non-string JSON keys are rejected instead of stringified;
+  a failing `aclose()` is logged with its error before re-raising; an injected
+  client must report into the application's health monitor; readiness is
+  documented as connectivity/authentication, not processing readiness.
+
+#### Added
+
+- `integrations/supabase/json_codec.py` with its own regression tests
+  (decoding, normalisation, deterministic encoding, escaping, round trip).
+- Tests for outcome metadata, retry exhaustion, the structural retry guard,
+  `Retry-After`, oversized error bodies, invalid timeouts, protocol-failure
+  health, shape errors and user-context refusal across all seven documented
+  request models.
+- Decisions D-019 (Decimal decoding), D-020 (two numeric serialisations),
+  D-021 (confirmed idempotency and the enqueue payload limitation) and open
+  question Q-006 (liquidation payload structure).
+
+### Phase 2 — Supabase integration and RPC contracts
+
+Adds the Supabase boundary only. No trading, order, financial or liquidation
+logic was implemented; no Supabase object was created, altered or dropped, and
+no live project was contacted.
+
+#### Added
+
+- `integrations/supabase/contracts.py`: central registry of the confirmed RPC
+  names with their authentication context and return relation, immutable typed
+  request models with the exact `p_*` argument mappings, and precision-safe
+  serialisation (`Decimal` as decimal strings, `UUID` as text, `float`
+  rejected). Engine event-processing RPCs are registered with
+  `arguments_documented=False`, so their unconfirmed signatures cannot be
+  guessed at a call site.
+- `integrations/supabase/errors.py`: error taxonomy and the single HTTP
+  classification point — authentication, authorization, validation/business
+  rejection, not found, timeout, network, server, rate limit, protocol and
+  user-context boundary failures, each with a fixed retryability.
+- `integrations/supabase/rpc.py`: `SupabaseClient`, the one RPC invocation
+  boundary. One `httpx.AsyncClient` with the service-role headers, bounded
+  timeouts, cancellation passthrough, bounded retries for retry-safe requests
+  with a byte-identical body, `RpcResult` with `rows()`/`first_row()`, an
+  explicit `check_health()` probe and a `supabase` health check reported after
+  every call.
+- `app/composition.py`: composition root that builds the health monitor, the
+  Supabase client and the `Application`; `__main__` now calls
+  `build_application(settings)` and contains no wiring.
+- Tests for the contracts (names, contexts, exact argument mappings, `Decimal`
+  and `float` handling, immutability, idempotency identifiers), the error
+  taxonomy, the client (success, retry, exhausted budget, non-retryable
+  rejection, timeout, network failure, malformed success, user-context refusal,
+  start/stop, startup failure, health reporting, secret redaction) and the
+  composition root.
+- `httpx>=0.27,<1.0` as the project's single runtime dependency, and decisions
+  D-016 (one async HTTP boundary instead of a Supabase SDK), D-017 (the engine
+  never invokes user-context RPCs) and D-018 (classified errors; retries only
+  for proven-nothing-applied failures of retry-safe requests).
+
+#### Changed
+
+- `pyproject.toml` declares `httpx`; `tests/unit/test_architecture.py` allows
+  adapters to import validated `config` and report into `health`.
+- Documentation describes the delivered boundary, its authentication split,
+  error table, retry policy, readiness behaviour and everything explicitly
+  deferred to later phases.
+- Q-002 is narrowed to the unconfirmed engine event-processing signatures (the
+  event pipeline remains unimplemented); Q-005 records the nullable optional
+  numeric arguments of `create_order_request_v2`.
+
+#### Notes
+
+- The engine starts without contacting Supabase. Readiness requires a real round
+  trip, so a process whose credentials are wrong runs but never reports ready.
+- No engine in-memory state is updated by the client; an RPC result is the only
+  thing returned, consistent with the commit rule (D-014).
+
+### Phase 1 remediation
+
 Phase 1 remediation from the independent code review. No trading, financial,
 market-data or liquidation logic was added, and no Supabase object was touched.
 
