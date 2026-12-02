@@ -7,13 +7,17 @@ calculation must behave exactly like a real one: no simulated prices, no
 fabricated fills, no "close enough" float math. This repository holds the Python
 engine only.
 
-> **Status: Supabase integration (Phase 2).** The foundation exists and is
-> tested (configuration, logging, six-state health, lifecycle, entry point), and
-> so does the Supabase boundary: confirmed RPC contracts, a typed client with
-> classified errors, bounded timeouts and idempotent retries, service-role
-> credential handling, and the refusal to invoke user-context RPCs. No trading,
-> order, financial or liquidation logic is implemented yet, and the event
-> pipeline is blocked on unconfirmed RPC signatures. See
+> **Status: Supabase integration (Phase 2) + event-processing RPC contracts
+> (Phase 3).** The foundation exists and is tested (configuration, logging,
+> six-state health, lifecycle, entry point), as does the Supabase boundary:
+> confirmed RPC contracts, a typed client with classified errors, bounded
+> timeouts and idempotent retries, service-role credential handling, and the
+> refusal to invoke user-context RPCs. The 12 engine event-processing RPC
+> contracts (claim/complete/fail/renew for order, financial and liquidation
+> events) are confirmed, typed, validated and unit-tested, including the JSONB
+> Decimal/number rules. No trading, order, financial or liquidation logic is
+> implemented, and no event workers run; the pipeline is deferred until the
+> returned record schemas are confirmed. See
 > [docs/ROADMAP.md](docs/ROADMAP.md) for the current state.
 
 ## Architecture in one paragraph
@@ -67,7 +71,8 @@ tmtrustmoney_engine_v2/
 │   ├── integrations/supabase/
 │   │   ├── contracts.py        # RPC names, auth contexts, typed requests
 │   │   ├── errors.py           # error taxonomy and classification
-│   │   └── rpc.py              # single RPC boundary + client lifecycle
+│   │   ├── rpc.py              # single RPC boundary + client lifecycle
+│   │   └── responses.py        # typed parsers for event-processing RPC returns
 │   ├── events/                 # claiming, leases, retries, recovery (planned)
 │   ├── health/monitor.py       # lifecycle state and readiness checks
 │   └── logging/setup.py        # root logger configuration
@@ -153,23 +158,32 @@ changes, no new tables, no migrations, no arbitrary SQL.
   authentication context and their confirmed return relation, plus immutable
   typed request models whose argument mappings are the exact `p_*` shapes.
   `Decimal` is serialised as a decimal string, `UUID` as canonical text, and
-  `float` is rejected.
+  `float` is rejected. The 12 engine event-processing contracts
+  (claim/complete/fail/renew for order, financial and liquidation events) are
+  typed and client-validated against the documented SQL bounds (worker id,
+  batch size 1–50, lease 10–300 s, financial retry delay 1–3600 s,
+  order/liquidation retry delay non-negative).
 - **Two authentication contexts.** User-facing request RPCs (order, cancel,
   close, withdrawal, deposit, admin decisions) require an authenticated user's
   JWT and are called by Flutter directly. The engine calls only service-role
-  operations (automatic TP/SL events, liquidation enqueue, and later claiming,
-  leases and completion). It refuses user-context RPCs rather than standing in
-  for a user, and it never assumes admin rights.
+  operations: automatic TP/SL events, liquidation enqueue, and the event
+  claiming/leases/completion/failure RPCs (contracts implemented; no workers run
+  yet). It refuses user-context RPCs rather than standing in for a user, and it
+  never assumes admin rights.
 - **Errors are classified once** into authentication, authorization, validation
   or business rejection, not found, timeout, network, server, rate limit,
   protocol and boundary failures, each with a fixed retryability.
 - **Numbers stay exact.** Responses are decoded so JSON numbers become
   `Decimal`, never `float`; `numeric` arguments are sent as decimal strings and
-  a `Decimal` inside a `jsonb` payload is sent as a JSON number.
+  a `Decimal` inside a `jsonb` payload is sent as a JSON number. Completion
+  account snapshots must be all-`Decimal` numbers (`margin_level` nullable JSON
+  null); quoted numerics, `float` and `bool` are rejected. Unknown JSONB fields
+  are preserved.
 - **Retries are safe or absent.** A call is retried only when the failure proved
   nothing was applied, the request is retry-safe and a durable `p_request_id` is
   present, preserved byte-identically across attempts. An uninterpretable
-  success is never retried.
+  success is never retried. The event-processing RPCs send no `p_request_id`,
+  so they are never retried by the client: their idempotency is SQL-side.
 - **Outcomes are honest.** Errors report how many attempts were made and whether
   the operation may have committed (`requires_reconciliation`); such an outcome
   is resolved by its request id, never by replaying with a new one.

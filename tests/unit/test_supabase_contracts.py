@@ -124,12 +124,13 @@ def test_deposit_request_returns_transactions_not_financial_events() -> None:
     assert contract_for(RpcName.CREATE_ADMIN_TRANSACTION_DECISION).returns == "financial_events"
 
 
-def test_engine_processing_rpcs_without_confirmed_signatures_are_undocumented() -> None:
+def test_only_complete_pending_order_remains_undocumented() -> None:
     undocumented = set(undocumented_rpcs())
 
-    assert RpcName.COMPLETE_ORDER_EVENT in undocumented
-    assert RpcName.CLAIM_FINANCIAL_EVENTS in undocumented
-    assert RpcName.FAIL_LIQUIDATION_EVENT in undocumented
+    assert undocumented == {RpcName.COMPLETE_PENDING_ORDER}
+    assert RpcName.COMPLETE_ORDER_EVENT not in undocumented
+    assert RpcName.CLAIM_FINANCIAL_EVENTS not in undocumented
+    assert RpcName.FAIL_LIQUIDATION_EVENT not in undocumented
     assert RpcName.ENQUEUE_LIQUIDATION not in undocumented
     assert RpcName.CREATE_ENGINE_CLOSE_ORDER_EVENT not in undocumented
 

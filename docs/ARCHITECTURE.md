@@ -113,7 +113,7 @@ Rules:
 - explicit rounding/quantisation where a value must be rounded;
 - no speculative abstractions — entities are added when their rules are known.
 
-Current state: planned (Phase 4).
+Current state: planned (Phase 5).
 
 ### Market data (`marketdata/`)
 
@@ -124,7 +124,7 @@ quotes into in-memory market state.
 Rules: never fabricate, replay or simulate prices; a stale quote is reported as
 unavailable, not used; prices are never persisted by the engine.
 
-Current state: planned (Phase 3).
+Current state: planned (Phase 4).
 
 ### State (`state/`)
 
@@ -135,7 +135,7 @@ working with).
 Rules: derived and disposable — rebuildable from Supabase and the feed; never
 authoritative; each slice is mutated only by its owning component.
 
-Current state: planned (Phase 3 for market state, Phase 4 for account state).
+Current state: planned (Phase 4 for market state, Phase 5 for account state).
 
 ### Order processing (`orders/`)
 
@@ -146,7 +146,7 @@ event processing. It is the only owner of the order state machine.
 Rules: re-derive quantities and prices from authoritative data, never trust
 client-supplied values; reject with a defined reason instead of guessing.
 
-Current state: planned (Phase 4).
+Current state: planned (Phase 5).
 
 ### Financial event processing (`financial/`)
 
@@ -168,7 +168,7 @@ Rules (see `DECISIONS.md`, D-014):
 The processor depends on a port this package owns; the concrete Supabase
 adapter implements it and is wired in `app/`.
 
-Current state: planned (Phase 5).
+Current state: planned (Phase 6).
 
 ### Liquidation processing (`liquidation/`)
 
@@ -187,7 +187,7 @@ It never fans a liquidation out into independent normal close-order events:
 that would produce partial liquidation, per-leg fees/PnL outside the single
 commit point, and no atomic outcome.
 
-Current state: planned (Phase 6). Margin rules and thresholds are not defined
+Current state: planned (Phase 7). Margin rules and thresholds are not defined
 yet and will be recorded in `DECISIONS.md` before implementation.
 
 ### Event pipeline (`events/`)
@@ -202,13 +202,14 @@ Rules: two instances never process the same event; a retried event either
 completes or fails with a reason; recovery relies on idempotent processors
 instead of assuming an interrupted event had no effect.
 
-Current state: planned (Phase 2 continuation) and blocked on the exact
-claim/lease/complete/fail RPC signatures (`DECISIONS.md`, Q-002). Their names are
-registered in `contracts.py` with `arguments_documented=False`.
+Current state: planned (Phase 2 continuation). The RPC signatures that blocked
+this work are confirmed and modelled in Phase 3 (D-022); the worker
+implementation itself remains deferred until the returned record columns and
+completion-result schemas are confirmed (Q-007).
 
 ### Supabase integration (`integrations/supabase/`)
 
-One centralised boundary around the **existing** RPCs. Four modules, one purpose
+One centralised boundary around the **existing** RPCs. Five modules, one purpose
 each:
 
 - `contracts.py` — the single registry of RPC names, their authentication
@@ -226,6 +227,10 @@ each:
   `apikey`/`Authorization` from the configured service key, posts to
   `{TM_SUPABASE_URL}/rest/v1/rpc/{name}`, applies timeouts and the retry policy,
   and reports a `supabase` readiness check.
+- `responses.py` — typed parsers for the engine event-processing RPC returns:
+  claim batches (one row per event record, unknown fields preserved), completion
+  objects, fail status strings and renewal booleans. A malformed success is a
+  `SupabaseProtocolError` with `possibly_committed=True` (D-022).
 
 #### Serialisation
 
@@ -241,6 +246,13 @@ each:
 A `numeric` argument is a string because PostgREST casts it to the declared
 parameter type; a `jsonb` value has no such cast, so a quoted number would change
 the stored type. Neither path uses `float`.
+
+The event-processing completion RPCs validate `p_account_snapshot` with
+`jsonb_typeof(...) = 'number'`. The `AccountSnapshot` request model therefore
+requires `balance`, `equity`, `floating_pnl`, `used_margin`, `free_margin` and
+`pending_margin` to be `Decimal` (encoded as JSON numbers, never quoted strings),
+allows `margin_level` to be `None` (JSON null), and rejects `float` and `bool`;
+unknown JSONB fields are preserved (D-022).
 
 A decoded payload containing a `float` is impossible by construction and is
 treated as a defect; invalid or non-standard JSON in a 2xx response is a
@@ -316,6 +328,11 @@ both engine mutations return the existing event for a known `request_id`, while
 `enqueue_liquidation_v2` does not compare the stored payload with the new one
 (D-021).
 
+The engine event-processing RPCs (claim/complete/renew/fail) carry **no**
+`p_request_id`, so the structural guard above never retries them; their safety is
+SQL-side (claim ownership, atomic completion idempotency, lease renewals), never
+client replay (D-022).
+
 #### Readiness
 
 Startup performs no network I/O, so bad credentials do not prevent the process
@@ -333,7 +350,9 @@ Rules: no schema changes, no new tables, no new RPCs, no arbitrary SQL surface,
 no second HTTP path for individual features.
 
 Current state: implemented and unit-tested against mocked transports (Phase 2).
-No engine processing RPC is callable yet; see `DECISIONS.md`, Q-002.
+The 12 engine event-processing RPC contracts are confirmed, modelled and tested
+(Phase 3), so they are callable through the client; event worker implementations
+are still out of scope (Q-007).
 
 ### Health and diagnostics (`health/`)
 
@@ -416,7 +435,7 @@ client and prevents the graph from collapsing into processor → concrete client
 
 Phase 2 implements the RPC boundary itself (`integrations/supabase/`), not the
 per-capability ports: those are added together with the processor that consumes
-them (`financial` in Phase 5, `events` and `liquidation` in Phases 2b/6), so no
+them (`financial` in Phase 6, `events` and `liquidation` in Phases 2b/7), so no
 speculative interface is written before its rules are known. The ownership table
 above is the contract; the boundary module is the single adapter underneath it.
 

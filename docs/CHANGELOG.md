@@ -9,6 +9,56 @@ in `ROADMAP.md`, not here.
 
 ## [Unreleased]
 
+### Phase 3 — Supabase event processing RPC contracts
+
+Adds the typed RPC contracts for the three durable event queues (order,
+financial, liquidation). No event workers, polling or background processing were
+implemented; no Supabase schema, table, index, policy or function was changed,
+and no live project was contacted.
+
+#### Added
+
+- `integrations/supabase/contracts.py`: twelve typed engine-context RPC
+  contracts — `claim_*_events_v2`, `complete_*_event_v2`, `fail_*_event_v2`,
+  `renew_*_event_lease_v2` for order, financial and liquidation events — with
+  the exact `p_*` argument names (including the different argument order of
+  `complete_financial_event_v2`) and client-side validation of the documented
+  SQL bounds (worker id per the engine-id rule, batch size 1–50, lease duration
+  10–300 s, financial retry delay 1–3600 s, order/liquidation retry delay
+  non-negative).
+- `AccountSnapshot` JSONB model: `balance`, `equity`, `floating_pnl`,
+  `used_margin`, `free_margin`, `pending_margin` must be `Decimal` (encoded as
+  JSON numbers, never quoted strings), `margin_level` may be `None` (JSON null),
+  `float`/`bool` are rejected, and unknown extra fields are preserved.
+- `integrations/supabase/responses.py`: typed parsers for claim batches,
+  completion objects, fail status strings and renewal booleans; malformed
+  successes raise `SupabaseProtocolError` with `possibly_committed=True`.
+- `FailStatus` constants (`not_owned`, `pending`, `failed`, `retry_scheduled`)
+  documenting the SQL return values, preserved verbatim.
+- A public `validate_engine_id()` shared by `Settings` and the worker-id
+  validation of the event contracts.
+- Tests for the new contracts: exact mappings, order-independent mapping by
+  name, UUID serialisation, worker/batch/lease/retry-delay validation bounds,
+  claim/completion/fail/renewal parsing, JSONB Decimal/number/null preservation,
+  nested JSONB numerics, malformed responses, no-retry behaviour (no
+  `p_request_id` on the wire) and health reporting.
+
+#### Changed
+
+- The twelve event-processing registry entries flipped from
+  `arguments_documented=False` to confirmed; `complete_pending_order_v2`
+  remains registered but undocumented.
+- Added `config/settings.py:validate_engine_id()`; `from_env` uses it, keeping
+  the existing `TM_ENGINE_ID` error message and rule.
+- Decisions D-022 (event-processing contracts are client-validated and never
+  wire-retried) and Q-007 (event record columns / completion-result schemas /
+  order/liquidation retry-delay upper bound remain open); the financial retry
+  delay is confirmed as 1–3600 s. Q-002 is resolved for the RPC signatures.
+  Phase references in the roadmap, architecture and decisions docs
+  are renumbered (price feed is now Phase 4).
+- `marketdata/client.py`, `state/market_state.py` and `pyproject.toml` phase
+  references updated accordingly.
+
 ### Phase 2 — final targeted remediation
 
 Closes the three Important findings of the independent final review. No trading,

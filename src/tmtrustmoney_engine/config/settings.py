@@ -103,8 +103,10 @@ class Settings:
             )
 
         engine_id = _read(values, "TM_ENGINE_ID") or _DEFAULT_ENGINE_ID
-        if _ENGINE_ID_PATTERN.fullmatch(engine_id) is None:
-            raise ConfigurationError(f"TM_ENGINE_ID must be {_ENGINE_ID_RULE}")
+        try:
+            validate_engine_id(engine_id)
+        except ValueError:
+            raise ConfigurationError(f"TM_ENGINE_ID must be {_ENGINE_ID_RULE}") from None
 
         return cls(
             environment=cast(Environment, environment_name),
@@ -115,6 +117,21 @@ class Settings:
             price_feed_url=_validate_url("TM_PRICE_FEED_URL", _read(values, "TM_PRICE_FEED_URL")),
             price_feed_token=_optional_secret(values, "TM_PRICE_FEED_TOKEN"),
         )
+
+
+def validate_engine_id(engine_id: str) -> str:
+    """Validate an engine/worker identifier and return it unchanged.
+
+    The engine's worker identity (``TM_ENGINE_ID``) is also the value sent as
+    ``p_worker_id`` to the event-processing claim/complete/renew/fail RPCs, so
+    this is the single authoritative rule for both.
+
+    Raises:
+        ValueError: if ``engine_id`` does not match the documented rule.
+    """
+    if _ENGINE_ID_PATTERN.fullmatch(engine_id) is None:
+        raise ValueError(f"engine/worker id must be {_ENGINE_ID_RULE}")
+    return engine_id
 
 
 def is_production_environment(environ: Mapping[str, str] | None = None) -> bool:

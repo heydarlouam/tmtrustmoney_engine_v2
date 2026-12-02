@@ -1,6 +1,6 @@
 """Client for the existing Cloudflare Price Feed Worker.
 
-Planned (see docs/ROADMAP.md, Phase 3) - not implemented yet. Responsibilities:
+Planned (see docs/ROADMAP.md, Phase 4) - not implemented yet. Responsibilities:
 
 - hold one WebSocket connection to the price feed worker and reconnect with
   bounded exponential backoff;

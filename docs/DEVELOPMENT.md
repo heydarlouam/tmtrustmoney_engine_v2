@@ -149,6 +149,11 @@ values.
     `possibly_committed` as "reconcile by that id". Never catch
     `httpx.TransportError` alone at the boundary: response decoding failures
     (`httpx.DecodingError`) are recorded separately and are ambiguous.
+    Event-processing RPCs (claim/complete/renew/fail) deliberately send no
+    `p_request_id`, so the client never retries them; parse their responses with
+    the typed parsers in `integrations/supabase/responses.py`. Account snapshots
+    for completion RPCs must be `Decimal` JSONB numbers (never quoted strings),
+    with `margin_level` nullable and `float`/`bool` rejected.
 11. **JSON.** Never call `Response.json()`; use `json_codec.decode_json`, which
     yields `Decimal` for numbers. Never serialise a financial value through
     `float`. A `Decimal` in a `numeric` argument is decimal text; a `Decimal` in

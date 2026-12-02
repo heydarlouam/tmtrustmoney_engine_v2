@@ -68,19 +68,44 @@ No trading, financial or liquidation logic is part of Phase 1.
 - [x] Documentation of the confirmed RPC contracts, idempotency limits,
       boundaries, serialisation policy and retry policy
 
-### Phase 2 continuation — Event pipeline — **Blocked**
+### Phase 2 continuation — Event pipeline — **Deferred**
 
 - [ ] Event claiming with `TM_ENGINE_ID` ownership and batch size limits
 - [ ] Lease acquisition, extension and expiry handling
 - [ ] Acknowledgement, typed failure recording, bounded retry with backoff
 - [ ] Expired-lease recovery on start-up and periodically
 
-Blocked by: the exact argument and return shapes of the claim/complete/renew/fail
-RPCs, plus event table columns, lease duration, maximum attempts and backoff
-schedule (`DECISIONS.md`, Q-002). Their names are registered but deliberately
-not modelled, so they cannot be called by guesswork.
+The RPC contracts that previously blocked these items are now confirmed, modelled
+and unit-tested in Phase 3 (claim/complete/renew/fail for order, financial and
+liquidation events). Implementing the pipeline itself — workers, leases,
+recovery — remains a later phase and is **not** part of Phase 3.
 
-## Phase 3 — Price feed and market state — **Planned**
+## Phase 3 — Supabase event processing RPC contracts — **Done**
+
+- [x] Twelve typed RPC contracts registered: claim/complete/fail/renew for
+      order, financial and liquidation events, with exact `p_*` argument names
+      and engine (service-role) context; `complete_pending_order_v2` stays
+      registered but undocumented
+- [x] Client-side validation of the documented SQL bounds: worker id (engine id
+      rule), batch size 1–50, lease duration 10–300 s, financial retry delay
+      1–3600 s, order/liquidation retry delay non-negative
+- [x] `AccountSnapshot` JSONB model: balance/equity/floating_pnl/used_margin/
+      free_margin/pending_margin as `Decimal` (JSON numbers, never quoted
+      strings), `margin_level` nullable, `float`/`bool` rejected, unknown extra
+      fields preserved
+- [x] Typed response parsers (`responses.py`) for claim batches, completion
+      objects, fail status strings and renewal booleans; malformed successes
+      become `SupabaseProtocolError` with `possibly_committed=True`
+- [x] No wire retry: these RPCs carry no `p_request_id`, so the Phase 2 retry
+      guard never replays them; completion idempotency and lease ownership are
+      SQL-side
+- [x] Unit tests for mappings, validation bounds, JSONB Decimal/number/null
+      preservation, malformed responses, no-retry behaviour and Phase 2
+      regression coverage
+- [x] Documentation of the contracts and the JSONB numeric rules; worker
+      implementation explicitly deferred
+
+## Phase 4 — Price feed and market state — **Planned**
 
 - [ ] WebSocket client for the existing Cloudflare Price Feed Worker
 - [ ] Reconnect with bounded backoff and heartbeat detection
@@ -89,7 +114,7 @@ not modelled, so they cannot be called by guesswork.
 - [ ] In-memory market state with read access for processors
 - [ ] Price feed readiness check registered with the health monitor
 
-## Phase 4 — Account state and order processing — **Planned**
+## Phase 5 — Account state and order processing — **Planned**
 
 - [ ] Domain entities for accounts, balances, positions, orders, instruments
 - [ ] Account state loaded from Supabase and reconciled
@@ -97,7 +122,7 @@ not modelled, so they cannot be called by guesswork.
 - [ ] Execution results handed to financial event processing
 - [ ] Order event processing wired into the lifecycle
 
-## Phase 5 — Financial event processing — **Planned**
+## Phase 6 — Financial event processing — **Planned**
 
 - [ ] Fee, realised PnL and balance-adjustment calculations with `Decimal`
 - [ ] Single explicit rounding/quantisation policy
@@ -107,7 +132,7 @@ not modelled, so they cannot be called by guesswork.
 - [ ] Idempotent application keyed by durable event identity
 - [ ] Reconciliation checks against Supabase truth
 
-## Phase 6 — Liquidation processing — **Planned**
+## Phase 7 — Liquidation processing — **Planned**
 
 - [ ] Margin and maintenance requirement rules (recorded in `DECISIONS.md` first)
 - [ ] Evaluation of all positions of one account on price updates and position
@@ -117,7 +142,7 @@ not modelled, so they cannot be called by guesswork.
 - [ ] RPC success as the only confirmation; failures stay retry-eligible
 - [ ] Audit-grade logging for every liquidation decision
 
-## Phase 7 — Operational hardening — **Planned**
+## Phase 8 — Operational hardening — **Planned**
 
 - [ ] Metrics and diagnostics endpoints/lines for claims, retries, staleness
 - [ ] Graceful shutdown draining in-flight leases

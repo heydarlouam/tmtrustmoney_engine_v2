@@ -43,7 +43,7 @@ and supply-chain cost.
 **Constraint:** a phase that needs a library (WebSocket client, Supabase client)
 adds it in that phase, with the version bound and the reason documented here or
 in its module docstring. Phase 2 added `httpx` for the Supabase boundary; see
-D-016. The price feed client adds its own dependency in Phase 3.
+D-016. The price feed client adds its own dependency in Phase 4.
 
 ## D-004 — `Decimal` for all money and trading math; `float` is forbidden
 
@@ -172,7 +172,6 @@ not that it definitely did not happen: commit is confirmed only by RPC success,
 and an ambiguous outcome is reconciled by the durable request id (D-014, D-021).
 Margin thresholds, partial-vs-full policy and ordering stay open (Q-004); the
 execution mechanism does not.
-
 ## D-014 — An RPC success is the only financial commit point
 
 **Decision:** Supabase is the authoritative financial state. A financial
@@ -366,6 +365,36 @@ second `EnqueueLiquidation` for the same operation with a new payload. Only the
 `enqueue_liquidation_v2` signature is confirmed — the structure of `p_payload`
 itself is not (Q-006), so no schema may be assumed from it.
 
+## D-022 — Event-processing RPC contracts are client-validated and never wire-retried
+
+**Decision:** the 12 event-processing RPC contracts
+(claim/complete/renew/fail for order, financial and liquidation events) are
+modelled as typed request objects whose `arguments()` methods are the exact
+`p_*` mappings. The client validates the documented SQL bounds before sending:
+worker id (the same rule as `TM_ENGINE_ID`), batch size 1–50, lease duration
+10–300 s, a financial retry delay of 1–3600 s, and a non-negative retry delay
+for order/liquidation fails. `p_account_snapshot` is an
+`AccountSnapshot` whose monetary fields must be `Decimal` (JSON numbers, never
+quoted strings — complementing D-020), `margin_level` may be `None` (JSON null),
+and `float`/`bool` are rejected; unknown JSONB fields are preserved.
+
+These requests carry **no** `p_request_id`, so the D-018 retry guard never
+retries them: their safety is SQL-side (claim ownership, atomic completion
+idempotency, lease renewals), never client replay. A malformed success is still
+a non-retryable `SupabaseProtocolError` with `possibly_committed=True`, decoded
+by the typed parsers in `integrations/supabase/responses.py`.
+
+**Why:** the SQL functions are the atomic persistence boundary and the source of
+truth for the queue semantics; the engine must not duplicate their calculations.
+Because no durable wire id exists for these calls, the client's structural retry
+guard correctly and automatically disables replay, which is exactly the D-014
+behaviour for mutations whose outcome could otherwise be applied twice.
+
+**Constraint:** do not add `p_request_id` or `retry_safe` to these contracts
+without a confirmed SQL idempotency key. Do not invent event payload schemas
+beyond the confirmed fields; the returned record columns and completion-result
+schemas stay open (Q-007).
+
 ## Open questions
 
 ### Q-001 — Dependency pinning strategy
@@ -375,22 +404,18 @@ WebSocket clients are added? Current state: version ranges only, no lockfile.
 
 ### Q-002 — Engine event-processing RPC signatures and queue contract
 
-Resolved for the request RPCs: the names, argument lists, return relations and
-authorisation contexts of the order, financial, deposit, engine TP/SL and
-liquidation-enqueue RPCs are confirmed and modelled in
-`integrations/supabase/contracts.py`.
+Resolved. The names, argument lists, auth contexts and return kinds of the 12
+engine event-processing RPCs (`claim_*_events_v2`, `complete_*_event_v2`,
+`renew_*_event_lease_v2`, `fail_*_event_v2` for order, financial and liquidation
+events) are confirmed and modelled in `integrations/supabase/contracts.py`
+(Phase 3). `complete_pending_order_v2` remains registered but is deliberately
+undocumented: its signature is not confirmed, and no request model exists for
+it.
 
-Still open, and therefore still unimplemented: the exact argument lists and
-return shapes of `claim_order_events_v2`, `complete_order_event_v2`,
-`complete_pending_order_v2`, `renew_order_event_lease_v2`,
-`fail_order_event_v2`, `claim_financial_events_v2`,
-`complete_financial_event_v2`, `renew_financial_event_lease_v2`,
-`fail_financial_event_v2`, `claim_liquidation_events_v2`,
-`complete_liquidation_event_v2`, `renew_liquidation_event_lease_v2` and
-`fail_liquidation_event_v2`; plus event table columns, lease duration, maximum
-attempts and the backoff schedule. Their names are registered with
-`arguments_documented=False`, so no request model exists for them. The event
-pipeline stays unimplemented until these are confirmed.
+What remains open is the *shape of the returned data*, not the signatures:
+event table columns, the internal schema of the completion result objects and
+the order/liquidation retry-delay upper bound (Q-007). The event pipeline stays
+unimplemented until those are confirmed.
 
 ### Q-005 — Optional numeric arguments of `create_order_request_v2`
 
@@ -412,7 +437,7 @@ the expected JSON types before Phase 6 constructs a payload.
 ### Q-003 — Price feed wire format
 
 The quote message schema, heartbeat behaviour and staleness tolerance of the
-existing Cloudflare worker need to be documented before the client in Phase 3 is
+existing Cloudflare worker need to be documented before the client in Phase 4 is
 written.
 
 ### Q-004 — Margin and liquidation rules
@@ -420,5 +445,26 @@ written.
 The execution mechanism is decided (D-013): one atomic, account-level
 `complete_liquidation_event_v2` call. Still open: maintenance margin thresholds,
 partial vs. full liquidation policy, and the ordering of positions inside the
-single prepared result. These must be recorded as decisions before Phase 6, not
+single prepared result. These must be recorded as decisions before Phase 7, not
 invented in code.
+
+### Q-007 — Event record columns and completion-result schemas
+
+The 12 event-processing RPC signatures and validation bounds are confirmed
+(D-022), but the shape of the data they return is not fully pinned:
+
+- `claim_*_events_v2` returns a set of event records; the per-row columns
+  (primary key, payload, attempt count, lease owner, lease expiry, status) are
+  not documented. The engine parses batches as opaque rows and preserves every
+  field, but a worker will need the real columns to act on a row.
+- `complete_*_event_v2` returns a JSON object; only the documented invariants are
+  known (order outcomes `opened`/`pending`/`rejected`, close-result fields, and
+  liquidation outcome `liquidated` with an orders array). The internal keys of
+  the returned object are not pinned.
+- `fail_*_event_v2` returns a status string; the known values are `not_owned`,
+  `pending`, `failed`, `retry_scheduled` (preserved verbatim). The financial
+  retry delay is confirmed as 1–3600 s; the order/liquidation retry-delay upper
+  bound is still unconfirmed — the engine validates only that those delays are
+  non-negative.
+
+Confirm these shapes before any worker consumes a batch or result.

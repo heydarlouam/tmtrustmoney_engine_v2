@@ -24,23 +24,26 @@ object produces a byte-identical body, which is how idempotency keys are
 preserved.
 
 Engine processing RPCs (claim/complete/renew/fail for orders, financial events
-and liquidation) are registered with ``arguments_documented=False``: their exact
-argument and return shapes are not available in this repository, so they are
-deliberately not modelled. There is no request class for them, which makes them
-impossible to call by accident instead of guessing at a signature.
+and liquidation) have confirmed argument lists and are modelled here. They do
+not carry a ``p_request_id``, so the client can never retry them structurally:
+their safety comes from the SQL-side idempotency of completion and claim
+ownership, never from client replay. ``complete_pending_order_v2`` is
+registered but deliberately not modelled: its signature is not confirmed in
+this repository.
 """
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import StrEnum
 from types import MappingProxyType
 from typing import ClassVar, Final
 from uuid import UUID
 
+from tmtrustmoney_engine.config.settings import validate_engine_id
 from tmtrustmoney_engine.integrations.supabase.json_codec import (
     JsonValue,
     decimal_text,
@@ -73,7 +76,8 @@ class RpcName(StrEnum):
     # C. Liquidation enqueue
     ENQUEUE_LIQUIDATION = "enqueue_liquidation_v2"
 
-    # D. Engine event processing (argument shapes not confirmed in this repository)
+    # D. Engine event processing (signatures confirmed in Phase 3; only
+    # complete_pending_order_v2 remains unconfirmed)
     CLAIM_ORDER_EVENTS = "claim_order_events_v2"
     COMPLETE_ORDER_EVENT = "complete_order_event_v2"
     COMPLETE_PENDING_ORDER = "complete_pending_order_v2"
@@ -107,6 +111,20 @@ class AdminEventType(StrEnum):
     DEPOSIT_REJECTION = "deposit_rejection"
     WITHDRAWAL_APPROVAL = "withdrawal_approval"
     WITHDRAWAL_REJECTION = "withdrawal_rejection"
+
+
+class FailStatus(StrEnum):
+    """Status strings returned by the ``fail_*_event_v2`` RPCs.
+
+    These are SQL return values and are preserved verbatim; a caller must not
+    normalise them into a common status. The set is documented, not enforced:
+    an unknown string is still a valid fail status and is passed through.
+    """
+
+    NOT_OWNED = "not_owned"
+    PENDING = "pending"
+    FAILED = "failed"
+    RETRY_SCHEDULED = "retry_scheduled"
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,49 +194,59 @@ _CONTRACTS: Final[tuple[RpcContract, ...]] = (
         "liquidation_events",
         arguments_documented=True,
     ),
-    # D. Engine event processing — names confirmed, signatures not available here.
+    # D. Engine event processing — names and signatures confirmed (Phase 3).
+    # ``returns`` is the event relation for claim RPCs and the scalar kind for
+    # the others. None of these carry ``p_request_id``, so the client never
+    # retries them structurally.
     RpcContract(
-        RpcName.CLAIM_ORDER_EVENTS, RpcAuthContext.ENGINE, None, arguments_documented=False
+        RpcName.CLAIM_ORDER_EVENTS, RpcAuthContext.ENGINE, "order_events", arguments_documented=True
     ),
     RpcContract(
-        RpcName.COMPLETE_ORDER_EVENT, RpcAuthContext.ENGINE, None, arguments_documented=False
+        RpcName.COMPLETE_ORDER_EVENT, RpcAuthContext.ENGINE, "json", arguments_documented=True
     ),
+    # complete_pending_order_v2 remains unconfirmed; deliberately not modelled.
     RpcContract(
         RpcName.COMPLETE_PENDING_ORDER, RpcAuthContext.ENGINE, None, arguments_documented=False
     ),
     RpcContract(
-        RpcName.RENEW_ORDER_EVENT_LEASE, RpcAuthContext.ENGINE, None, arguments_documented=False
+        RpcName.RENEW_ORDER_EVENT_LEASE, RpcAuthContext.ENGINE, "boolean", arguments_documented=True
     ),
-    RpcContract(RpcName.FAIL_ORDER_EVENT, RpcAuthContext.ENGINE, None, arguments_documented=False),
+    RpcContract(RpcName.FAIL_ORDER_EVENT, RpcAuthContext.ENGINE, "text", arguments_documented=True),
     RpcContract(
-        RpcName.CLAIM_FINANCIAL_EVENTS, RpcAuthContext.ENGINE, None, arguments_documented=False
+        RpcName.CLAIM_FINANCIAL_EVENTS,
+        RpcAuthContext.ENGINE,
+        "financial_events",
+        arguments_documented=True,
     ),
     RpcContract(
-        RpcName.COMPLETE_FINANCIAL_EVENT, RpcAuthContext.ENGINE, None, arguments_documented=False
+        RpcName.COMPLETE_FINANCIAL_EVENT, RpcAuthContext.ENGINE, "json", arguments_documented=True
     ),
     RpcContract(
         RpcName.RENEW_FINANCIAL_EVENT_LEASE,
         RpcAuthContext.ENGINE,
-        None,
-        arguments_documented=False,
+        "boolean",
+        arguments_documented=True,
     ),
     RpcContract(
-        RpcName.FAIL_FINANCIAL_EVENT, RpcAuthContext.ENGINE, None, arguments_documented=False
+        RpcName.FAIL_FINANCIAL_EVENT, RpcAuthContext.ENGINE, "text", arguments_documented=True
     ),
     RpcContract(
-        RpcName.CLAIM_LIQUIDATION_EVENTS, RpcAuthContext.ENGINE, None, arguments_documented=False
+        RpcName.CLAIM_LIQUIDATION_EVENTS,
+        RpcAuthContext.ENGINE,
+        "liquidation_events",
+        arguments_documented=True,
     ),
     RpcContract(
-        RpcName.COMPLETE_LIQUIDATION_EVENT, RpcAuthContext.ENGINE, None, arguments_documented=False
+        RpcName.COMPLETE_LIQUIDATION_EVENT, RpcAuthContext.ENGINE, "json", arguments_documented=True
     ),
     RpcContract(
         RpcName.RENEW_LIQUIDATION_EVENT_LEASE,
         RpcAuthContext.ENGINE,
-        None,
-        arguments_documented=False,
+        "boolean",
+        arguments_documented=True,
     ),
     RpcContract(
-        RpcName.FAIL_LIQUIDATION_EVENT, RpcAuthContext.ENGINE, None, arguments_documented=False
+        RpcName.FAIL_LIQUIDATION_EVENT, RpcAuthContext.ENGINE, "text", arguments_documented=True
     ),
 )
 
@@ -246,6 +274,47 @@ def undocumented_rpcs() -> tuple[RpcName, ...]:
 def _optional_decimal_text(value: Decimal | None) -> JsonValue:
     """Serialise an optional ``numeric`` argument, keeping ``None`` as JSON null."""
     return None if value is None else decimal_text(value)
+
+
+# SQL-confirmed bounds for the engine event-processing RPC arguments. The batch
+# size and lease duration ranges, and the financial retry delay 1-3600 s, are
+# documented by the SQL functions. The order/liquidation fail contracts confirm
+# only a non-negative retry delay (a scheduled retry must not be in the past);
+# their upper bound remains open (Q-007).
+MIN_BATCH_SIZE: Final[int] = 1
+MAX_BATCH_SIZE: Final[int] = 50
+DEFAULT_BATCH_SIZE: Final[int] = 10
+MIN_LEASE_SECONDS: Final[int] = 10
+MAX_LEASE_SECONDS: Final[int] = 300
+DEFAULT_LEASE_SECONDS: Final[int] = 60
+DEFAULT_RETRY_DELAY_SECONDS: Final[int] = 30
+MIN_FINANCIAL_RETRY_DELAY_SECONDS: Final[int] = 1
+MAX_FINANCIAL_RETRY_DELAY_SECONDS: Final[int] = 3600
+
+
+def validate_worker_id(worker_id: str) -> None:
+    """Validate a ``p_worker_id`` value (the engine's worker identity).
+
+    The worker id identifies the engine instance that claims and leases events;
+    the documented rule is the same as ``TM_ENGINE_ID``. If the SQL functions
+    ever diverge from it, that difference is an open question, not an assumption
+    to widen here.
+    """
+    if not isinstance(worker_id, str):
+        raise ValueError("worker_id must be a string")
+    validate_engine_id(worker_id)
+
+
+def _validate_int_range(name: str, value: int, low: int, high: int) -> None:
+    """Reject a non-int, ``bool`` or out-of-range integer argument."""
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise ValueError(f"{name} must be an integer in [{low}, {high}]")
+
+
+def _validate_non_negative_int(name: str, value: int) -> None:
+    """Reject a non-int, ``bool`` or negative integer argument."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
 
 
 class RpcRequest(ABC):
@@ -487,4 +556,412 @@ class EnqueueLiquidation(RpcRequest):
             # and encoded as a JSON number (D-020). The exact liquidation
             # payload structure is still unconfirmed (Q-004/Q-006).
             "p_payload": normalize_json_value(dict(self.payload)),
+        }
+
+
+# --------------------------------------------------------------------------- #
+# Engine event-processing contracts (Phase 3)
+# --------------------------------------------------------------------------- #
+#
+# The 12 RPCs below are the typed contracts for the order, financial and
+# liquidation durable event queues. They carry no ``p_request_id``: the SQL
+# functions establish safety (completion idempotency, claim ownership, lease
+# renewals), so the client's structural retry guard correctly never retries
+# them. Unknown JSONB fields are preserved; event record column schemas are
+# still open (Q-007).
+
+_SNAPSHOT_FIELDS: Final[frozenset[str]] = frozenset(
+    {
+        "balance",
+        "equity",
+        "floating_pnl",
+        "used_margin",
+        "free_margin",
+        "pending_margin",
+        "margin_level",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class AccountSnapshot:
+    """Financial account snapshot sent as ``p_account_snapshot`` (JSONB object).
+
+    The SQL completion functions validate these fields with
+    ``jsonb_typeof(...) = 'number'``, so every monetary field must be a
+    ``Decimal`` (encoded as a JSON number, never a quoted string) and ``float``
+    and ``bool`` are rejected. ``margin_level`` may be ``None`` (JSON null).
+    Unknown extra fields are preserved as-is.
+    """
+
+    balance: Decimal
+    equity: Decimal
+    floating_pnl: Decimal
+    used_margin: Decimal
+    free_margin: Decimal
+    pending_margin: Decimal
+    margin_level: Decimal | None = None
+    extra: Mapping[str, object] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        for name, value in (
+            ("balance", self.balance),
+            ("equity", self.equity),
+            ("floating_pnl", self.floating_pnl),
+            ("used_margin", self.used_margin),
+            ("free_margin", self.free_margin),
+            ("pending_margin", self.pending_margin),
+        ):
+            if not isinstance(value, Decimal):
+                raise ValueError(f"{name} must be a Decimal; JSONB numbers require Decimal (D-020)")
+        if self.margin_level is not None and not isinstance(self.margin_level, Decimal):
+            raise ValueError("margin_level must be a Decimal or None (JSON null)")
+        if any(name in self.extra for name in _SNAPSHOT_FIELDS):
+            raise ValueError(
+                "snapshot money fields must be set as dedicated attributes, not via extra"
+            )
+
+    def to_json_value(self) -> dict[str, JsonValue]:
+        """Return the normalised JSONB object: Decimals kept, extras validated."""
+        normalized = normalize_json_value(dict(self.extra))
+        if not isinstance(normalized, dict):
+            raise AssertionError("a mapping snapshot always normalises to an object")
+        value: dict[str, JsonValue] = {
+            "balance": self.balance,
+            "equity": self.equity,
+            "floating_pnl": self.floating_pnl,
+            "used_margin": self.used_margin,
+            "free_margin": self.free_margin,
+            "pending_margin": self.pending_margin,
+            "margin_level": self.margin_level,
+        }
+        value.update(normalized)
+        return value
+
+
+def _validate_event_id(event_id: UUID) -> None:
+    """Validate a ``p_event_id`` argument."""
+    if not isinstance(event_id, UUID):
+        raise ValueError("event_id must be a UUID")
+
+
+@dataclass(frozen=True, slots=True)
+class ClaimOrderEventsRequest(RpcRequest):
+    """Claim a batch of due order events (``claim_order_events_v2``)."""
+
+    rpc: ClassVar[RpcName] = RpcName.CLAIM_ORDER_EVENTS
+
+    worker_id: str
+    batch_size: int = DEFAULT_BATCH_SIZE
+    lease_seconds: int = DEFAULT_LEASE_SECONDS
+
+    def __post_init__(self) -> None:
+        validate_worker_id(self.worker_id)
+        _validate_int_range("batch_size", self.batch_size, MIN_BATCH_SIZE, MAX_BATCH_SIZE)
+        _validate_int_range(
+            "lease_seconds", self.lease_seconds, MIN_LEASE_SECONDS, MAX_LEASE_SECONDS
+        )
+
+    def arguments(self) -> dict[str, JsonValue]:
+        return {
+            "p_worker_id": self.worker_id,
+            "p_batch_size": self.batch_size,
+            "p_lease_seconds": self.lease_seconds,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CompleteOrderEventRequest(RpcRequest):
+    """Complete an order event (``complete_order_event_v2``)."""
+
+    rpc: ClassVar[RpcName] = RpcName.COMPLETE_ORDER_EVENT
+
+    event_id: UUID
+    worker_id: str
+    order_result: Mapping[str, object]
+    account_snapshot: AccountSnapshot
+
+    def __post_init__(self) -> None:
+        _validate_event_id(self.event_id)
+        validate_worker_id(self.worker_id)
+
+    def arguments(self) -> dict[str, JsonValue]:
+        return {
+            "p_event_id": str(self.event_id),
+            "p_worker_id": self.worker_id,
+            "p_order_result": normalize_json_value(dict(self.order_result)),
+            "p_account_snapshot": self.account_snapshot.to_json_value(),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class FailOrderEventRequest(RpcRequest):
+    """Fail an order event (``fail_order_event_v2``)."""
+
+    rpc: ClassVar[RpcName] = RpcName.FAIL_ORDER_EVENT
+
+    event_id: UUID
+    worker_id: str
+    error: str
+    retry_delay_seconds: int = DEFAULT_RETRY_DELAY_SECONDS
+
+    def __post_init__(self) -> None:
+        _validate_event_id(self.event_id)
+        validate_worker_id(self.worker_id)
+        if not isinstance(self.error, str) or not self.error.strip():
+            raise ValueError("error must be a non-empty string")
+        _validate_non_negative_int("retry_delay_seconds", self.retry_delay_seconds)
+
+    def arguments(self) -> dict[str, JsonValue]:
+        return {
+            "p_event_id": str(self.event_id),
+            "p_worker_id": self.worker_id,
+            "p_error": self.error,
+            "p_retry_delay_seconds": self.retry_delay_seconds,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class RenewOrderEventLeaseRequest(RpcRequest):
+    """Renew an order event lease (``renew_order_event_lease_v2``)."""
+
+    rpc: ClassVar[RpcName] = RpcName.RENEW_ORDER_EVENT_LEASE
+
+    event_id: UUID
+    worker_id: str
+    lease_seconds: int = DEFAULT_LEASE_SECONDS
+
+    def __post_init__(self) -> None:
+        _validate_event_id(self.event_id)
+        validate_worker_id(self.worker_id)
+        _validate_int_range(
+            "lease_seconds", self.lease_seconds, MIN_LEASE_SECONDS, MAX_LEASE_SECONDS
+        )
+
+    def arguments(self) -> dict[str, JsonValue]:
+        return {
+            "p_event_id": str(self.event_id),
+            "p_worker_id": self.worker_id,
+            "p_lease_seconds": self.lease_seconds,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ClaimFinancialEventsRequest(RpcRequest):
+    """Claim a batch of due financial events (``claim_financial_events_v2``)."""
+
+    rpc: ClassVar[RpcName] = RpcName.CLAIM_FINANCIAL_EVENTS
+
+    worker_id: str
+    batch_size: int = DEFAULT_BATCH_SIZE
+    lease_seconds: int = DEFAULT_LEASE_SECONDS
+
+    def __post_init__(self) -> None:
+        validate_worker_id(self.worker_id)
+        _validate_int_range("batch_size", self.batch_size, MIN_BATCH_SIZE, MAX_BATCH_SIZE)
+        _validate_int_range(
+            "lease_seconds", self.lease_seconds, MIN_LEASE_SECONDS, MAX_LEASE_SECONDS
+        )
+
+    def arguments(self) -> dict[str, JsonValue]:
+        return {
+            "p_worker_id": self.worker_id,
+            "p_batch_size": self.batch_size,
+            "p_lease_seconds": self.lease_seconds,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CompleteFinancialEventRequest(RpcRequest):
+    """Complete a financial event (``complete_financial_event_v2``).
+
+    The SQL function validates the account snapshot and the financial event
+    result; its argument order is ``p_account_snapshot`` **before**
+    ``p_result``, preserved exactly here.
+    """
+
+    rpc: ClassVar[RpcName] = RpcName.COMPLETE_FINANCIAL_EVENT
+
+    event_id: UUID
+    worker_id: str
+    account_snapshot: AccountSnapshot
+    result: Mapping[str, object]
+
+    def __post_init__(self) -> None:
+        _validate_event_id(self.event_id)
+        validate_worker_id(self.worker_id)
+
+    def arguments(self) -> dict[str, JsonValue]:
+        return {
+            "p_event_id": str(self.event_id),
+            "p_worker_id": self.worker_id,
+            "p_account_snapshot": self.account_snapshot.to_json_value(),
+            "p_result": normalize_json_value(dict(self.result)),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class FailFinancialEventRequest(RpcRequest):
+    """Fail a financial event (``fail_financial_event_v2``).
+
+    The financial retry delay is SQL-confirmed as an integer in 1-3600 seconds
+    (inclusive); zero and negative values are rejected.
+    """
+
+    rpc: ClassVar[RpcName] = RpcName.FAIL_FINANCIAL_EVENT
+
+    event_id: UUID
+    worker_id: str
+    error: str
+    retry_delay_seconds: int = DEFAULT_RETRY_DELAY_SECONDS
+
+    def __post_init__(self) -> None:
+        _validate_event_id(self.event_id)
+        validate_worker_id(self.worker_id)
+        if not isinstance(self.error, str) or not self.error.strip():
+            raise ValueError("error must be a non-empty string")
+        _validate_int_range(
+            "retry_delay_seconds",
+            self.retry_delay_seconds,
+            MIN_FINANCIAL_RETRY_DELAY_SECONDS,
+            MAX_FINANCIAL_RETRY_DELAY_SECONDS,
+        )
+
+    def arguments(self) -> dict[str, JsonValue]:
+        return {
+            "p_event_id": str(self.event_id),
+            "p_worker_id": self.worker_id,
+            "p_error": self.error,
+            "p_retry_delay_seconds": self.retry_delay_seconds,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class RenewFinancialEventLeaseRequest(RpcRequest):
+    """Renew a financial event lease (``renew_financial_event_lease_v2``)."""
+
+    rpc: ClassVar[RpcName] = RpcName.RENEW_FINANCIAL_EVENT_LEASE
+
+    event_id: UUID
+    worker_id: str
+    lease_seconds: int = DEFAULT_LEASE_SECONDS
+
+    def __post_init__(self) -> None:
+        _validate_event_id(self.event_id)
+        validate_worker_id(self.worker_id)
+        _validate_int_range(
+            "lease_seconds", self.lease_seconds, MIN_LEASE_SECONDS, MAX_LEASE_SECONDS
+        )
+
+    def arguments(self) -> dict[str, JsonValue]:
+        return {
+            "p_event_id": str(self.event_id),
+            "p_worker_id": self.worker_id,
+            "p_lease_seconds": self.lease_seconds,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ClaimLiquidationEventsRequest(RpcRequest):
+    """Claim a batch of due liquidation events (``claim_liquidation_events_v2``)."""
+
+    rpc: ClassVar[RpcName] = RpcName.CLAIM_LIQUIDATION_EVENTS
+
+    worker_id: str
+    batch_size: int = DEFAULT_BATCH_SIZE
+    lease_seconds: int = DEFAULT_LEASE_SECONDS
+
+    def __post_init__(self) -> None:
+        validate_worker_id(self.worker_id)
+        _validate_int_range("batch_size", self.batch_size, MIN_BATCH_SIZE, MAX_BATCH_SIZE)
+        _validate_int_range(
+            "lease_seconds", self.lease_seconds, MIN_LEASE_SECONDS, MAX_LEASE_SECONDS
+        )
+
+    def arguments(self) -> dict[str, JsonValue]:
+        return {
+            "p_worker_id": self.worker_id,
+            "p_batch_size": self.batch_size,
+            "p_lease_seconds": self.lease_seconds,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CompleteLiquidationEventRequest(RpcRequest):
+    """Complete a liquidation event (``complete_liquidation_event_v2``).
+
+    The SQL function expects outcome ``liquidated`` plus an orders array inside
+    ``p_liquidation_result`` and validates the account snapshot. The payload's
+    internal schema is validated by SQL; unknown fields are preserved.
+    """
+
+    rpc: ClassVar[RpcName] = RpcName.COMPLETE_LIQUIDATION_EVENT
+
+    event_id: UUID
+    worker_id: str
+    liquidation_result: Mapping[str, object]
+    account_snapshot: AccountSnapshot
+
+    def __post_init__(self) -> None:
+        _validate_event_id(self.event_id)
+        validate_worker_id(self.worker_id)
+
+    def arguments(self) -> dict[str, JsonValue]:
+        return {
+            "p_event_id": str(self.event_id),
+            "p_worker_id": self.worker_id,
+            "p_liquidation_result": normalize_json_value(dict(self.liquidation_result)),
+            "p_account_snapshot": self.account_snapshot.to_json_value(),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class FailLiquidationEventRequest(RpcRequest):
+    """Fail a liquidation event (``fail_liquidation_event_v2``)."""
+
+    rpc: ClassVar[RpcName] = RpcName.FAIL_LIQUIDATION_EVENT
+
+    event_id: UUID
+    worker_id: str
+    error: str
+    retry_delay_seconds: int = DEFAULT_RETRY_DELAY_SECONDS
+
+    def __post_init__(self) -> None:
+        _validate_event_id(self.event_id)
+        validate_worker_id(self.worker_id)
+        if not isinstance(self.error, str) or not self.error.strip():
+            raise ValueError("error must be a non-empty string")
+        _validate_non_negative_int("retry_delay_seconds", self.retry_delay_seconds)
+
+    def arguments(self) -> dict[str, JsonValue]:
+        return {
+            "p_event_id": str(self.event_id),
+            "p_worker_id": self.worker_id,
+            "p_error": self.error,
+            "p_retry_delay_seconds": self.retry_delay_seconds,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class RenewLiquidationEventLeaseRequest(RpcRequest):
+    """Renew a liquidation event lease (``renew_liquidation_event_lease_v2``)."""
+
+    rpc: ClassVar[RpcName] = RpcName.RENEW_LIQUIDATION_EVENT_LEASE
+
+    event_id: UUID
+    worker_id: str
+    lease_seconds: int = DEFAULT_LEASE_SECONDS
+
+    def __post_init__(self) -> None:
+        _validate_event_id(self.event_id)
+        validate_worker_id(self.worker_id)
+        _validate_int_range(
+            "lease_seconds", self.lease_seconds, MIN_LEASE_SECONDS, MAX_LEASE_SECONDS
+        )
+
+    def arguments(self) -> dict[str, JsonValue]:
+        return {
+            "p_event_id": str(self.event_id),
+            "p_worker_id": self.worker_id,
+            "p_lease_seconds": self.lease_seconds,
         }

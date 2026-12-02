@@ -1,6 +1,6 @@
 """In-memory market state.
 
-Planned (see docs/ROADMAP.md, Phase 3) - not implemented yet. Will hold the
+Planned (see docs/ROADMAP.md, Phase 4) - not implemented yet. Will hold the
 latest accepted price per instrument together with its exchange timestamp and
 staleness state, and expose read access for order, financial-event and
 liquidation processing.
