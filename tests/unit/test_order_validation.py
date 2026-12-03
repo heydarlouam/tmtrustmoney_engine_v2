@@ -241,9 +241,7 @@ def test_step_alignment_decimal_precision_edge_cases(
     size: str, step_size: str, valid: bool
 ) -> None:
     # A tiny min_size isolates the step-alignment rule for sub-0.01 sizes.
-    instrument = make_instrument(
-        min_size=Decimal("0.0001"), step_size=Decimal(step_size)
-    )
+    instrument = make_instrument(min_size=Decimal("0.0001"), step_size=Decimal(step_size))
     order = make_order(order_type=OrderType.LIMIT, size=Decimal(size))
     if valid:
         validate_order(order, instrument=instrument, quote_state=make_state())
@@ -485,6 +483,3 @@ def test_limit_order_without_pending_price_is_not_rejected() -> None:
     # (Q-009); this phase therefore does not enforce it.
     order = make_order(order_type=OrderType.LIMIT)
     validate_order(order, instrument=make_instrument(), quote_state=make_state())
-
-
-

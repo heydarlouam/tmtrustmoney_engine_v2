@@ -219,9 +219,7 @@ def parse_order_events(records: Sequence[Mapping[str, object]]) -> tuple[OrderEv
 def _require_event_type(record: Mapping[str, object]) -> str:
     raw = record.get(_ROW_EVENT_TYPE)
     if raw is None:
-        raise OrderEventError(
-            OrderEventReason.MISSING_EVENT_TYPE, "event_type is required"
-        )
+        raise OrderEventError(OrderEventReason.MISSING_EVENT_TYPE, "event_type is required")
     if not isinstance(raw, str) or raw not in _KNOWN_EVENT_TYPES:
         raise OrderEventError(
             OrderEventReason.UNSUPPORTED_EVENT_TYPE,
@@ -244,17 +242,13 @@ def _require_uuid_field(
     try:
         return UUID(raw)
     except ValueError:
-        raise OrderEventError(
-            invalid_reason, f"{key} must be a UUID string"
-        ) from None
+        raise OrderEventError(invalid_reason, f"{key} must be a UUID string") from None
 
 
 def _require_payload(record: Mapping[str, object]) -> Mapping[str, object]:
     raw = record.get(_ROW_PAYLOAD)
     if not isinstance(raw, Mapping):
-        raise OrderEventError(
-            OrderEventReason.MALFORMED_PAYLOAD, "payload must be a JSON object"
-        )
+        raise OrderEventError(OrderEventReason.MALFORMED_PAYLOAD, "payload must be a JSON object")
     return raw
 
 
@@ -409,6 +403,7 @@ def _parse_close(
         order_id=order_id,
         close_reason=close_reason,
     )
+
 
 # --------------------------------------------------------------------------- #
 # Deterministic execution request id (UUIDv5, never a fresh random UUID)

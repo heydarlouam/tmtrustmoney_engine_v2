@@ -162,11 +162,7 @@ def test_parse_order_event_accepts_exact_live_table_row_shape(event_type: str) -
         "user_id": str(USER_ID),
         "event_type": event_type,
         "order_id": None if event_type == "place_order" else str(ORDER_ID),
-        "payload": (
-            _place_row()["payload"]
-            if event_type == "place_order"
-            else {}
-        ),
+        "payload": (_place_row()["payload"] if event_type == "place_order" else {}),
     }
     event = parse_order_event(row)
     assert event.event_id == EVENT_ID
@@ -283,9 +279,7 @@ def test_parse_place_event_rejects_non_object_payload() -> None:
         ("client_request_id", None),
     ],
 )
-def test_parse_place_event_rejects_invalid_payload_field(
-    key: str, bad: object
-) -> None:
+def test_parse_place_event_rejects_invalid_payload_field(key: str, bad: object) -> None:
     with pytest.raises(OrderEventError) as excinfo:
         parse_order_event(_place_row(**{key: bad}))
     assert excinfo.value.reason is OrderEventReason.INVALID_PAYLOAD_FIELD

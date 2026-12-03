@@ -59,7 +59,6 @@ def _require_aware_utc(value: object, name: str) -> datetime:
     return value.astimezone(UTC)
 
 
-
 class QuoteSide(StrEnum):
     """Which side of the book an execution uses."""
 
@@ -173,9 +172,7 @@ def validate_order(
 
 def _validate_size(order: Order, instrument: Instrument) -> None:
     if not order.size.is_finite() or order.size <= 0:
-        raise OrderValidationError(
-            OrderValidationReason.SIZE_NOT_POSITIVE, "size must be positive"
-        )
+        raise OrderValidationError(OrderValidationReason.SIZE_NOT_POSITIVE, "size must be positive")
     if order.size < instrument.min_size:
         raise OrderValidationError(
             OrderValidationReason.SIZE_BELOW_MIN,
@@ -229,9 +226,7 @@ def _validate_sl_tp(order: Order) -> None:
             )
 
 
-def _validate_market_quote(
-    order: Order, quote_state: MarketState, now: datetime | None
-) -> None:
+def _validate_market_quote(order: Order, quote_state: MarketState, now: datetime | None) -> None:
     """Validate the market-execution quote prerequisite.
 
     Order of checks, each with a distinct reason: unsupported symbol, missing
@@ -273,4 +268,3 @@ def _validate_market_quote(
     # not invoke ``execution_quote_side``: that pure helper maps the required
     # side only when a caller explicitly supplies the open/close intent, which
     # cannot be inferred from persisted order fields in this phase.
-

@@ -149,22 +149,10 @@ def test_margin_for_rejects_invalid_leverage_and_inputs() -> None:
 
 def test_pending_trigger_kind_maps_the_four_combinations() -> None:
     assert pending_trigger_kind(OrderType.MARKET, OrderSide.BUY) is None
-    assert (
-        pending_trigger_kind(OrderType.LIMIT, OrderSide.BUY)
-        is PendingTriggerKind.BUY_LIMIT
-    )
-    assert (
-        pending_trigger_kind(OrderType.LIMIT, OrderSide.SELL)
-        is PendingTriggerKind.SELL_LIMIT
-    )
-    assert (
-        pending_trigger_kind(OrderType.STOP, OrderSide.BUY)
-        is PendingTriggerKind.BUY_STOP
-    )
-    assert (
-        pending_trigger_kind(OrderType.STOP, OrderSide.SELL)
-        is PendingTriggerKind.SELL_STOP
-    )
+    assert pending_trigger_kind(OrderType.LIMIT, OrderSide.BUY) is PendingTriggerKind.BUY_LIMIT
+    assert pending_trigger_kind(OrderType.LIMIT, OrderSide.SELL) is PendingTriggerKind.SELL_LIMIT
+    assert pending_trigger_kind(OrderType.STOP, OrderSide.BUY) is PendingTriggerKind.BUY_STOP
+    assert pending_trigger_kind(OrderType.STOP, OrderSide.SELL) is PendingTriggerKind.SELL_STOP
 
 
 @pytest.mark.parametrize(
@@ -200,8 +188,7 @@ def test_pending_trigger_inclusive_boundaries(
     expected: bool,
 ) -> None:
     assert (
-        PendingTrigger(kind).is_triggered(bid=bid, ask=ask, pending_price=pending_price)
-        is expected
+        PendingTrigger(kind).is_triggered(bid=bid, ask=ask, pending_price=pending_price) is expected
     )
 
 
@@ -244,58 +231,46 @@ def test_pending_trigger_sell_stop_triggers_on_bid_before_mid_crosses() -> None:
 
 def test_execution_price_market_open_buy_fills_at_ask() -> None:
     quote = _quote(bid=Decimal("1998.50"), ask=Decimal("1999.10"), mid=Decimal("1998.80"))
-    assert (
-        execution_price(
-            quote,
-            position_side=OrderSide.BUY,
-            closing=False,
-            order_type=OrderType.MARKET,
-            pending_price=None,
-        )
-        == Decimal("1999.10")
-    )
+    assert execution_price(
+        quote,
+        position_side=OrderSide.BUY,
+        closing=False,
+        order_type=OrderType.MARKET,
+        pending_price=None,
+    ) == Decimal("1999.10")
 
 
 def test_execution_price_market_open_sell_fills_at_bid() -> None:
     quote = _quote(bid=Decimal("1998.50"), ask=Decimal("1999.10"), mid=Decimal("1998.80"))
-    assert (
-        execution_price(
-            quote,
-            position_side=OrderSide.SELL,
-            closing=False,
-            order_type=OrderType.MARKET,
-            pending_price=None,
-        )
-        == Decimal("1998.50")
-    )
+    assert execution_price(
+        quote,
+        position_side=OrderSide.SELL,
+        closing=False,
+        order_type=OrderType.MARKET,
+        pending_price=None,
+    ) == Decimal("1998.50")
 
 
 def test_execution_price_market_close_buy_position_fills_at_bid() -> None:
     quote = _quote(bid=Decimal("1998.50"), ask=Decimal("1999.10"), mid=Decimal("1998.80"))
-    assert (
-        execution_price(
-            quote,
-            position_side=OrderSide.BUY,
-            closing=True,
-            order_type=OrderType.MARKET,
-            pending_price=None,
-        )
-        == Decimal("1998.50")
-    )
+    assert execution_price(
+        quote,
+        position_side=OrderSide.BUY,
+        closing=True,
+        order_type=OrderType.MARKET,
+        pending_price=None,
+    ) == Decimal("1998.50")
 
 
 def test_execution_price_market_close_sell_position_fills_at_ask() -> None:
     quote = _quote(bid=Decimal("1998.50"), ask=Decimal("1999.10"), mid=Decimal("1998.80"))
-    assert (
-        execution_price(
-            quote,
-            position_side=OrderSide.SELL,
-            closing=True,
-            order_type=OrderType.MARKET,
-            pending_price=None,
-        )
-        == Decimal("1999.10")
-    )
+    assert execution_price(
+        quote,
+        position_side=OrderSide.SELL,
+        closing=True,
+        order_type=OrderType.MARKET,
+        pending_price=None,
+    ) == Decimal("1999.10")
 
 
 def test_execution_price_triggered_pending_fills_at_cross_mid() -> None:
@@ -406,31 +381,25 @@ def test_execution_price_sell_limit_not_triggered_when_only_mid_crossed() -> Non
 def test_execution_price_buy_stop_fills_when_ask_crossed_but_mid_has_not() -> None:
     # ask crossed >= pending while the mid is still below pending -> triggers, fills at mid.
     quote = _quote(bid=Decimal("99.90"), ask=Decimal("100.05"), mid=Decimal("99.975"))
-    assert (
-        execution_price(
-            quote,
-            position_side=OrderSide.BUY,
-            closing=False,
-            order_type=OrderType.STOP,
-            pending_price=Decimal("100.00"),
-        )
-        == Decimal("99.975")
-    )
+    assert execution_price(
+        quote,
+        position_side=OrderSide.BUY,
+        closing=False,
+        order_type=OrderType.STOP,
+        pending_price=Decimal("100.00"),
+    ) == Decimal("99.975")
 
 
 def test_execution_price_sell_stop_fills_when_bid_crossed_but_mid_has_not() -> None:
     # bid crossed <= pending while the mid is still above pending -> triggers, fills at mid.
     quote = _quote(bid=Decimal("99.95"), ask=Decimal("100.15"), mid=Decimal("100.05"))
-    assert (
-        execution_price(
-            quote,
-            position_side=OrderSide.SELL,
-            closing=False,
-            order_type=OrderType.STOP,
-            pending_price=Decimal("100.00"),
-        )
-        == Decimal("100.05")
-    )
+    assert execution_price(
+        quote,
+        position_side=OrderSide.SELL,
+        closing=False,
+        order_type=OrderType.STOP,
+        pending_price=Decimal("100.00"),
+    ) == Decimal("100.05")
 
 
 def test_execution_price_untriggered_pending_raises() -> None:
@@ -516,9 +485,7 @@ def test_apply_pending_fill_moves_reserved_margin_and_deducts_commission() -> No
 
 def test_apply_pending_fill_rejects_margin_over_pending() -> None:
     with pytest.raises(SnapshotCalculationError) as excinfo:
-        apply_pending_fill(
-            _snapshot(), margin=Decimal("250.01"), commission=Decimal("4.00")
-        )
+        apply_pending_fill(_snapshot(), margin=Decimal("250.01"), commission=Decimal("4.00"))
     assert "pending margin" in str(excinfo.value).lower()
 
 

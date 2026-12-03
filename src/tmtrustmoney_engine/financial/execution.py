@@ -111,9 +111,7 @@ def commission_for(size: Decimal, step_size: Decimal) -> Decimal:
     return quantize((size / step_size) * COMMISSION_PER_STEP)
 
 
-def margin_for(
-    size: Decimal, contract_size: Decimal, price: Decimal, leverage: int
-) -> Decimal:
+def margin_for(size: Decimal, contract_size: Decimal, price: Decimal, leverage: int) -> Decimal:
     """Margin required at ``price``: ``(size x contract_size x price) / leverage``.
 
     ``leverage`` comes from the account (never hardcoded); it must be a positive
@@ -166,9 +164,7 @@ class PendingTrigger:
 
     kind: PendingTriggerKind
 
-    def is_triggered(
-        self, *, bid: Decimal, ask: Decimal, pending_price: Decimal
-    ) -> bool:
+    def is_triggered(self, *, bid: Decimal, ask: Decimal, pending_price: Decimal) -> bool:
         bid = _require_positive_decimal(bid, "bid")
         ask = _require_positive_decimal(ask, "ask")
         pending_price = _require_positive_decimal(pending_price, "pending_price")
@@ -181,9 +177,7 @@ class PendingTrigger:
         return bid <= pending_price
 
 
-def pending_trigger_kind(
-    order_type: OrderType, side: OrderSide
-) -> PendingTriggerKind | None:
+def pending_trigger_kind(order_type: OrderType, side: OrderSide) -> PendingTriggerKind | None:
     """The pending trigger kind for an order type/side, or ``None`` for market.
 
     Raises ``TypeError`` for invalid runtime types or an unsupported order type.
@@ -196,17 +190,9 @@ def pending_trigger_kind(
         return None
     side_long = side is OrderSide.BUY
     if order_type is OrderType.LIMIT:
-        return (
-            PendingTriggerKind.BUY_LIMIT
-            if side_long
-            else PendingTriggerKind.SELL_LIMIT
-        )
+        return PendingTriggerKind.BUY_LIMIT if side_long else PendingTriggerKind.SELL_LIMIT
     if order_type is OrderType.STOP:
-        return (
-            PendingTriggerKind.BUY_STOP
-            if side_long
-            else PendingTriggerKind.SELL_STOP
-        )
+        return PendingTriggerKind.BUY_STOP if side_long else PendingTriggerKind.SELL_STOP
     raise TypeError(f"unsupported order type: {order_type!r}")
 
 
@@ -304,9 +290,7 @@ def apply_pending_fill(
     margin = _require_non_negative_decimal(margin, "margin")
     commission = _require_non_negative_decimal(commission, "commission")
     if margin > snapshot.pending_margin:
-        raise SnapshotCalculationError(
-            "margin exceeds the pending margin available for this order"
-        )
+        raise SnapshotCalculationError("margin exceeds the pending margin available for this order")
 
     new_pending = snapshot.pending_margin - margin
     new_used = snapshot.used_margin + margin
@@ -326,9 +310,7 @@ def apply_pending_fill(
     )
 
 
-def apply_pending_reject(
-    snapshot: AccountSnapshot, *, margin: Decimal
-) -> AccountSnapshot:
+def apply_pending_reject(snapshot: AccountSnapshot, *, margin: Decimal) -> AccountSnapshot:
     """The snapshot after a pending order is rejected/cancelled.
 
     The reserved ``margin`` is released from ``pending_margin``; balance, used
@@ -340,9 +322,7 @@ def apply_pending_reject(
     snapshot = _require_snapshot(snapshot)
     margin = _require_non_negative_decimal(margin, "margin")
     if margin > snapshot.pending_margin:
-        raise SnapshotCalculationError(
-            "margin exceeds the pending margin available for this order"
-        )
+        raise SnapshotCalculationError("margin exceeds the pending margin available for this order")
 
     new_pending = snapshot.pending_margin - margin
     new_free = quantize_money(
