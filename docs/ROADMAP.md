@@ -186,13 +186,30 @@ Still open in Phase 4:
 - [ ] Verify the deployed worker's accepted header name before any auth header
       is sent; the configured `TM_PRICE_FEED_TOKEN` stays unused until then
 
-## Phase 5 — Account state and order processing — **Planned**
+## Phase 5 — Account state and order processing — **In progress**
 
-- [ ] Domain entities for accounts, balances, positions, orders, instruments
+Phase 5.1 (domain entities) — **Done**:
+
+- [x] Immutable, validated domain entities in `domain/models.py`: `Account` /
+      `AccountSnapshot` (confirmed completion-snapshot fields plus UUID identity),
+      `Order` (confirmed `complete_order_event_v2` contract surface with nullable
+      optional prices), `Instrument` (metadata; no hardcoded catalog), and
+      SQL-evidenced enums `OrderSide` / `OrderType` / `OrderStatus`
+- [x] No position entity: an independent position concept is not established by
+      the current architecture; documented as unresolved (Q-008)
+- [x] No new domain error types: `DomainValidationError` remains the single
+      domain error; rejection-reason taxonomy deferred to order validation
+- [x] Unit tests for every model and validation rule (no network access)
+- [x] Documentation updates (ARCHITECTURE, DECISIONS D-025 / Q-008 / Q-009,
+      CHANGELOG, README)
+
+Still planned in Phase 5:
+
 - [ ] Account state loaded from Supabase and reconciled
-- [ ] Order validation rules and rejection reasons
+- [ ] Order validation rules and rejection reasons (Phase 5.2)
 - [ ] Execution results handed to financial event processing
 - [ ] Order event processing wired into the lifecycle
+- [ ] Position model once the architecture establishes one (Q-008)
 
 ## Phase 6 — Financial event processing — **Planned**
 

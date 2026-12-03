@@ -28,7 +28,11 @@ engine only.
 > root and lifecycle via `app/price_feed_component.py`: a bounded startup
 > readiness wait that continues degraded on timeout, a required `price_feed`
 > health check with a five-way classification, and automatic recovery to
-> `running` when all seven symbols become fresh. All trading,
+> `running` when all seven symbols become fresh. Phase 5.1 added the pure domain
+> entities — `Account`/`AccountSnapshot` (confirmed completion-snapshot fields),
+> `Order` (confirmed `complete_order_event_v2` contract surface), `Instrument`
+> (metadata, no hardcoded catalog) and the SQL-evidenced enums — all immutable
+> with `Decimal`-only, finite, nullable-aware validation. All trading,
 > order, financial and liquidation logic remain pending.
 > See [docs/ROADMAP.md](docs/ROADMAP.md) for the current state.
 
@@ -74,7 +78,7 @@ tmtrustmoney_engine_v2/
 │   ├── app/composition.py      # runtime wiring (monitor + Supabase client + price feed component)
 │   ├── config/settings.py      # immutable validated settings
 │   ├── config/secrets.py       # redacting secret value type
-│   ├── domain/models.py        # market quote model (rest planned)
+│   ├── domain/models.py        # domain entities (quotes, accounts, orders, instruments)
 │   ├── marketdata/price_feed_client.py  # price feed client (Phase 4.4)
 │   ├── state/                  # market state implemented; account state planned
 │   ├── orders/processor.py     # order processing (planned)

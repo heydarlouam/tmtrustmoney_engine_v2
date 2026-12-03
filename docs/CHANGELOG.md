@@ -9,6 +9,47 @@ in `ROADMAP.md`, not here.
 
 ## [Unreleased]
 
+### Phase 5.1 — Domain entities
+
+Implements the pure domain models required by the later account-state, order-
+validation, event-processing and financial phases. No Supabase, Cloudflare
+Worker, Flutter, financial-processing or runtime integration changes were made;
+no dependencies added; no network access in code or tests.
+
+#### Added
+
+- `domain/models.py` immutable, validated entities: `AccountSnapshot` /
+  `Account` (UUID identity plus the confirmed `complete_*_event_v2` snapshot
+  fields), `Order` (the confirmed `complete_order_event_v2` contract surface —
+  `id`, symbol, side, order type, size, status, leverage, margin, commission,
+  client_request_id and nullable entry/pending/take-profit/stop-loss prices),
+  and `Instrument` (symbol/min_size/max_size/step_size/price_precision; no
+  hardcoded catalog, no `contract_size`).
+- SQL-evidenced enums `OrderSide` (`buy`/`sell`), `OrderType`
+  (`market`/`limit`/`stop`) and `OrderStatus`
+  (`open`/`pending`/`rejected`/`cancelled`/`closed`).
+- Construction-time validation: `Decimal`-only monetary values (bool/int/float
+  rejected), finite Decimals, nullable optionals, enum membership, UUID
+  identity, non-empty strings, and instrument size/precision metadata
+  invariants.
+- Tests: `tests/unit/test_domain_account.py`, `test_domain_order.py`,
+  `test_domain_instrument.py` covering valid construction, invalid types,
+  boolean-as-numeric, non-finite values, missing required values, nullable
+  prices, enum validation, immutability and equality/hash.
+- Decisions D-025; open questions Q-008 (position concept) and Q-009 (order
+  numeric sign/quantisation constraints); ARCHITECTURE, ROADMAP and README
+  updated.
+
+#### Notes
+
+- No `Position` entity: the current architecture does not establish an
+  independent position concept, so none is invented (Q-008).
+- No domain rejection-code taxonomy was added: nothing beyond the existing
+  `DomainValidationError` is justified by confirmed rules yet; order rejection
+  reasons belong to the order-validation phase (5.2).
+- Order state transitions are not modelled: none are confirmed, so arbitrary
+  transitions are not silently allowed.
+
 ### Phase 4.5 — Price feed lifecycle & health integration
 
 Wires the market data client into the application composition root, lifecycle

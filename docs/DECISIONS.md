@@ -490,6 +490,46 @@ never include feed tokens, secrets, authorization headers or sensitive
 connection details. Do not spin up a second health/readiness system, and do not
 report readiness from connection status alone.
 
+## D-025 — Phase 5.1 domain entities: confirmed surface, no speculation
+
+**Decision:** Phase 5.1 introduces exactly the pure domain entities whose field
+sets and enum vocabularies are established by the confirmed contracts, and no
+more:
+
+- `AccountSnapshot` / `Account` (UUID identity) mirror the confirmed
+  `p_account_snapshot` JSONB shape (`balance`, `equity`, `floating_pnl`,
+  `used_margin`, `free_margin`, `pending_margin` as `Decimal`, `margin_level`
+  nullable) and the `p_account_id` UUID of `enqueue_liquidation_v2`. No sign or
+  cross-field constraints are added: the SQL contracts do not confirm them.
+- `Order` carries the `complete_order_event_v2` contract surface (id, symbol,
+  side, order type, size, status, leverage, margin, commission,
+  client_request_id, nullable entry/pending/take-profit/stop-loss prices). Only
+  structural validation is applied; sign, ordering and cross-field constraints
+  are deferred to order validation (Q-009).
+- `Instrument` carries `symbol`, `min_size`, `max_size`, `step_size`,
+  `price_precision`; the symbol is validated as a non-empty string only, so the
+  seven-symbol catalog is not hardcoded. `contract_size` is omitted until
+  established (Q-009).
+- Enums `OrderSide` (`buy`/`sell`), `OrderType`
+  (`market`/`limit`/`stop`) and `OrderStatus`
+  (`open`/`pending`/`rejected`/`cancelled`/`closed`) are restricted to the
+  SQL-evidenced values. No state-transition machine is implemented because no
+  transitions are confirmed.
+- No `Position` entity: an independent position concept is not established by
+  the current architecture, so none is invented (Q-008).
+- No new error/rejection taxonomy: `DomainValidationError` remains the single
+  domain error; a rejection-reason taxonomy belongs to order validation.
+
+**Why:** the repository has no evidence for additional fields, statuses or
+transitions (Q-007 remains open for the completion-result key shapes), and the
+task rules forbid inferring missing database fields or inventing business rules.
+Anything not confirmable is recorded as an open question instead of a guess.
+
+**Constraint:** later phases must extend these models only from confirmed SQL
+contracts. In particular, account state (Phase 5.2+) must not assume sign
+constraints on the snapshot fields, and order validation must not assume
+transitions that are not confirmed.
+
 ## Open questions
 
 ### Q-001 — Dependency pinning strategy
@@ -586,3 +626,34 @@ The 12 event-processing RPC signatures and validation bounds are confirmed
   non-negative.
 
 Confirm these shapes before any worker consumes a batch or result.
+
+### Q-008 — Independent position concept
+
+The confirmed architecture operates on order events (`order_events`) with the
+documented completion outcomes `opened`/`pending`/`rejected`, and liquidation is
+one atomic account-level call (D-013). No position table, position RPC or
+documented position lifecycle exists in this repository, so Phase 5.1 does not
+implement a `Position` entity — an open order and a separate position are not
+treated as interchangeable. Confirm whether the platform stores positions as a
+distinct concept (and their fields) before any position model is added.
+
+### Q-009 — Domain value constraints (signs and quantisation) and instrument metadata source
+
+Phase 5.1 validates only confirmed structural rules: `Decimal`-only, finite,
+nullable optionals, enum membership, UUID identity, non-empty strings, and the
+instrument size/precision structural invariants (positive finite min/step/max,
+non-negative integer precision, `min_size <= max_size`). Still open and not
+enforced:
+
+- sign constraints for order `size`, `leverage`, `margin`, `commission` and the
+  account snapshot fields (e.g. must `size` and `margin` be positive? can
+  `equity` or `floating_pnl` go negative?);
+- quantisation/step alignment of order sizes and prices;
+- the exact SQL-enforced bounds of the instrument metadata fields, and the
+  source of the `min_size`/`max_size`/`step_size`/`price_precision` values;
+- whether the order records (and completion results) carry `contract_size` or
+  other unconfirmed fields, and the exact `complete_order_event_v2` result keys
+  (Q-007).
+
+Record these as decisions before the validation phase consumes them; they are
+not invented in code.
