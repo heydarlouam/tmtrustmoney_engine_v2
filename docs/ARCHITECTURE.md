@@ -125,29 +125,51 @@ contract, with timestamps normalised to UTC and invalid constructions raising
 `DomainValidationError`.
 
 Phase 5.1 added the pure domain entities that the later account-state, order-
-validation, event-processing and financial phases will build on:
+validation, event-processing and financial phases will build on. They are
+aligned with the actual Supabase table definitions (`public.orders`,
+`public.instruments`, `trading_accounts`) and their CHECK constraints:
 
-- `AccountSnapshot` / `Account` — the confirmed `complete_*_event_v2` snapshot
-  fields (`balance`, `equity`, `floating_pnl`, `used_margin`, `free_margin`,
-  `pending_margin` as `Decimal`, `margin_level` nullable) plus UUID account
-  identity (the `p_account_id` shape of `enqueue_liquidation_v2`). No sign or
-  cross-field constraints are enforced because the SQL contracts do not confirm
-  them.
-- `Order` — the confirmed `complete_order_event_v2` contract surface: identity,
-  symbol, side, order type, size, status, leverage, margin, commission, client
-  request id and nullable entry/pending/take-profit/stop-loss prices. Only
-  structural validation applies (types, finiteness, nullability, enums); sign,
-  ordering and cross-field rules belong to order validation (Phase 5.2).
-- `Instrument` — metadata (`symbol`, `min_size`, `max_size`, `step_size`,
-  `price_precision`); the symbol is validated only as a non-empty string, so the
-  seven-symbol worker catalog is not hardcoded here. `contract_size` is absent
-  until the architecture establishes it (Q-008/Q-009).
-- Enums `OrderSide`, `OrderType`, `OrderStatus` restricted to the SQL-evidenced
-  values; no state-transition model is implemented because none is confirmed.
+- `AccountSnapshot` / `Account` — `AccountSnapshot` mirrors the confirmed
+  `complete_*_event_v2` snapshot fields (`balance`, `equity`, `floating_pnl`,
+  `used_margin`, `free_margin`, `pending_margin` as `Decimal`, `margin_level`
+  nullable). The confirmed CHECK constraints are enforced: `used_margin >= 0`
+  and `pending_margin >= 0`; `balance`, `equity`, `floating_pnl`,
+  `free_margin` and `margin_level` remain sign-unrestricted because the
+  liquidation contract permits negative balance/equity/free_margin. `Account`
+  adds the confirmed `trading_accounts` state fields: UUID `user_id`, integer
+  `leverage` (`> 0`, booleans rejected), `liquidation_status`
+  (active/liquidating/liquidated), `is_active`, and nullable `liquidated_at` /
+  `liquidation_id`. No other cross-field financial constraints are enforced
+  because the SQL contracts do not confirm them.
+- `Order` — aligned with the confirmed `public.orders` table: identity, symbol,
+  side, order type, size, status, integer leverage, margin, commission, pnl,
+  version, account/user ids, execution request id, client request id, and
+  nullable entry/pending/exit/take-profit/stop-loss prices, close/cancel/reject
+  reasons, liquidation id, and filled/closed timestamps. Confirmed CHECK
+  constraints are enforced (`size > 0`, `leverage > 0`, `version > 0`,
+  `margin >= 0`, `commission >= 0`, positive optional prices, unrestricted
+  `pnl` sign).
+  `client_request_id` is nullable (persisted); the stricter new-order RPC
+  requirement lives in the integration-layer request contract. No lifecycle
+  transitions or cross-field rules are modelled because none are confirmed.
+- `Instrument` — aligned with the confirmed `public.instruments` table: symbol,
+  display name, kind (crypto/metal/oil/index), min/max/step size, price
+  precision (integer 0..10), `contract_size` and `enabled`. The seven-symbol
+  worker catalog is not hardcoded here. No extra rules (for example a size-step
+  alignment check) are invented because none are confirmed.
+- Enums `OrderSide`, `OrderType`, `OrderStatus`, `CloseReason`, `InstrumentKind`,
+  `LiquidationStatus` restricted to the SQL-evidenced values; no state-transition
+  model is implemented because none is confirmed.
 - No `Position` entity: an independent position concept is not established by the
   current architecture and is reported as unresolved rather than invented. No
   new error types were added: `DomainValidationError` remains the single domain
   error, and a rejection-reason taxonomy is deferred to order validation.
+
+Confirmed database constraints are enforced in the domain models; Engine-level
+business rules that are not confirmed (transitions, quantisation/step alignment,
+additional account snapshot sign/cross-field rules beyond the confirmed non-negative
+`used_margin` / `pending_margin`) are explicitly deferred to later phases (see
+DECISIONS.md, D-026).
 
 Current state: `MarketQuote` (Phase 4.2) and the Phase 5.1 entities implemented;
 account state and order validation planned (Phase 5.2+).

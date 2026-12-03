@@ -6,13 +6,14 @@ Implemented:
   seven symbols supported by the existing Cloudflare Price Feed Worker. It is
   the engine's only representation of a received price and matches the worker's
   confirmed tick contract (see docs/DECISIONS.md, Q-003).
-- Phase 5.1 domain entities: ``AccountSnapshot`` / ``Account`` (the confirmed
-  completion-snapshot fields plus identity), ``Order`` (the confirmed
-  ``complete_order_event_v2`` contract surface), ``Instrument`` (metadata, with
-  no hardcoded catalog), and the SQL-evidenced enums ``OrderSide``,
-  ``OrderType`` and ``OrderStatus``. No position model exists yet: the current
-  architecture does not establish an independent position concept (see
-  docs/DECISIONS.md, Q-008).
+- Phase 5.1 domain entities aligned to the confirmed Supabase tables: ``Order``
+  (public.orders), ``Instrument`` (public.instruments), ``AccountSnapshot`` /
+  ``Account`` (the confirmed ``p_account_snapshot`` JSONB shape plus
+  trading_accounts identity/state fields), and the SQL-evidenced enums
+  ``OrderSide``, ``OrderType``, ``OrderStatus``, ``CloseReason``,
+  ``InstrumentKind`` and ``LiquidationStatus``. No position model exists yet:
+  the current architecture does not establish an independent position concept
+  (see docs/DECISIONS.md, Q-008).
 
 Planned (see docs/ROADMAP.md) — not implemented yet:
 
@@ -138,6 +139,40 @@ def _require_uuid(value: object, name: str) -> None:
         raise DomainValidationError(f"{name} must be a UUID")
 
 
+def _require_finite_non_negative_decimal(value: object, name: str) -> Decimal:
+    dec = _require_finite_decimal(value, name)
+    if dec < 0:
+        raise DomainValidationError(f"{name} must be non-negative")
+    return dec
+
+
+def _optional_finite_positive_decimal(value: object, name: str) -> None:
+    if value is not None:
+        _require_finite_positive_decimal(value, name)
+
+
+def _require_int_not_bool(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise DomainValidationError(f"{name} must be an integer")
+    return value
+
+
+def _require_bool(value: object, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise DomainValidationError(f"{name} must be a boolean")
+    return value
+
+
+def _optional_uuid(value: object, name: str) -> None:
+    if value is not None:
+        _require_uuid(value, name)
+
+
+def _optional_aware_utc(value: object, name: str) -> None:
+    if value is not None:
+        _require_aware_utc(value, name)
+
+
 class OrderSide(StrEnum):
     """Side of an order (``buy`` / ``sell``), per the confirmed SQL vocabulary."""
 
@@ -163,16 +198,46 @@ class OrderStatus(StrEnum):
     CLOSED = "closed"
 
 
+class CloseReason(StrEnum):
+    """Why an order was closed, per the confirmed ``close_reason`` vocabulary."""
+
+    MANUAL = "manual"
+    TAKE_PROFIT = "take_profit"
+    STOP_LOSS = "stop_loss"
+    LIQUIDATION = "liquidation"
+
+
+class InstrumentKind(StrEnum):
+    """Kind of an instrument, per the confirmed ``public.instruments.kind`` vocabulary."""
+
+    CRYPTO = "crypto"
+    METAL = "metal"
+    OIL = "oil"
+    INDEX = "index"
+
+
+class LiquidationStatus(StrEnum):
+    """Liquidation status of a trading account, per the confirmed SQL vocabulary."""
+
+    ACTIVE = "active"
+    LIQUIDATING = "liquidating"
+    LIQUIDATED = "liquidated"
+
+
 @dataclass(frozen=True, slots=True)
 class AccountSnapshot:
     """A pure-domain financial account snapshot.
 
     Mirrors the ``p_account_snapshot`` JSONB shape confirmed for the
     ``complete_*_event_v2`` RPCs: the six monetary fields are ``Decimal`` and
-    ``margin_level`` is nullable. No sign or cross-field relationships are
-    enforced here because the SQL contracts do not confirm them; only the type,
-    finiteness and nullability rules that are confirmed are applied. Unlike the
-    integration-layer model, this value object carries no unknown-field bag.
+    ``margin_level`` is nullable. The confirmed CHECK constraints are enforced:
+    ``used_margin >= 0`` and ``pending_margin >= 0`` (finite non-negative
+    Decimals). ``balance``, ``equity``, ``floating_pnl``, ``free_margin`` and
+    ``margin_level`` remain sign-unrestricted because the liquidation contract
+    permits negative balance/equity/free_margin. No other cross-field
+    relationships are enforced; only the type, finiteness and nullability rules
+    that are confirmed are applied. Unlike the integration-layer model, this
+    value object carries no unknown-field bag.
     """
 
     balance: Decimal
@@ -188,65 +253,106 @@ class AccountSnapshot:
             ("balance", self.balance),
             ("equity", self.equity),
             ("floating_pnl", self.floating_pnl),
-            ("used_margin", self.used_margin),
             ("free_margin", self.free_margin),
-            ("pending_margin", self.pending_margin),
         ):
             _require_finite_decimal(value, name)
+        for name, value in (
+            ("used_margin", self.used_margin),
+            ("pending_margin", self.pending_margin),
+        ):
+            _require_finite_non_negative_decimal(value, name)
         if self.margin_level is not None:
             _require_finite_decimal(self.margin_level, "margin_level")
 
 
 @dataclass(frozen=True, slots=True)
 class Account:
-    """Trading account identity plus its confirmed financial snapshot.
+    """A trading account: identity plus its confirmed financial snapshot.
 
-    Account identity is a UUID, matching the ``p_account_id`` argument of the
-    confirmed ``enqueue_liquidation_v2`` contract.
+    Fields mirror the confirmed ``trading_accounts`` table: UUID ``account_id``
+    and ``user_id``, integer ``leverage`` (confirmed CHECK ``leverage > 0``;
+    booleans rejected), the ``liquidation_status`` vocabulary, ``is_active``,
+    and the nullable ``liquidated_at`` / ``liquidation_id`` linkage.
     """
 
     account_id: UUID
+    user_id: UUID
     snapshot: AccountSnapshot
+    leverage: int
+    liquidation_status: LiquidationStatus
+    is_active: bool
+    liquidated_at: datetime | None = None
+    liquidation_id: UUID | None = None
 
     def __post_init__(self) -> None:
         _require_uuid(self.account_id, "account_id")
+        _require_uuid(self.user_id, "user_id")
         if not isinstance(self.snapshot, AccountSnapshot):
             raise DomainValidationError("snapshot must be an AccountSnapshot")
+        _require_int_not_bool(self.leverage, "leverage")
+        if self.leverage <= 0:
+            raise DomainValidationError("leverage must be positive")
+        if not isinstance(self.liquidation_status, LiquidationStatus):
+            raise DomainValidationError("liquidation_status must be a LiquidationStatus")
+        _require_bool(self.is_active, "is_active")
+        _optional_aware_utc(self.liquidated_at, "liquidated_at")
+        _optional_uuid(self.liquidation_id, "liquidation_id")
 
 
 @dataclass(frozen=True, slots=True)
 class Order:
-    """An immutable order record.
+    """An immutable order record aligned with the confirmed ``public.orders`` table.
 
-    Field set follows the confirmed ``complete_order_event_v2`` contract surface
-    (see Phase 5.1): identity, symbol, side, order type, size, status, leverage,
-    margin, commission, client request id and the optional entry/pending/
-    take-profit/stop-loss prices. Optional prices are explicitly nullable.
-    Monetary, size, margin and commission values are ``Decimal``.
+    Field set follows the confirmed ``public.orders`` schema (see Phase 5.1).
+    Confirmed CHECK constraints implemented here:
 
-    Only construction-time structural validation is applied (types, finiteness,
-    nullability, enum membership). Sign, ordering and cross-field constraints
-    (for example ``pending_price`` required for limit/stop orders) belong to the
-    order-validation phase and are intentionally not invented here.
+    - ``size > 0``, ``margin >= 0`` and ``commission >= 0`` (positive/non-negative
+      finite Decimals);
+    - ``leverage > 0`` as an integer (booleans rejected);
+    - ``version > 0`` as an integer (booleans rejected);
+    - ``pnl`` is finite but unrestricted in sign;
+    - optional prices (``entry_price``, ``pending_price``, ``exit_price``,
+      ``take_profit``, ``stop_loss``) are positive finite Decimals when present;
+    - ``side`` / ``order_type`` / ``status`` / ``close_reason`` use the confirmed
+      vocabularies.
+
+    ``client_request_id`` is nullable here because the persisted row allows null;
+    the *new-order* ``place_order_v2`` RPC requires it, so that stricter rule
+    lives in the integration-layer request contract, not on this entity. No
+    lifecycle transitions or cross-field rules are modelled: none are confirmed.
     """
 
     id: UUID
+    account_id: UUID
+    user_id: UUID
     symbol: str
     side: OrderSide
     order_type: OrderType
     size: Decimal
     status: OrderStatus
-    leverage: Decimal
+    leverage: int
     margin: Decimal
     commission: Decimal
-    client_request_id: str
+    pnl: Decimal
+    version: int
     entry_price: Decimal | None = None
     pending_price: Decimal | None = None
+    exit_price: Decimal | None = None
     take_profit: Decimal | None = None
     stop_loss: Decimal | None = None
+    client_request_id: str | None = None
+    execution_request_id: UUID | None = None
+    close_reason: CloseReason | None = None
+    cancel_reason: str | None = None
+    reject_reason: str | None = None
+    liquidation_id: UUID | None = None
+    filled_at: datetime | None = None
+    closed_at: datetime | None = None
 
     def __post_init__(self) -> None:
         _require_uuid(self.id, "id")
+        _require_uuid(self.account_id, "account_id")
+        _require_uuid(self.user_id, "user_id")
         _require_non_empty_string(self.symbol, "symbol")
         if not isinstance(self.side, OrderSide):
             raise DomainValidationError("side must be an OrderSide")
@@ -254,52 +360,81 @@ class Order:
             raise DomainValidationError("order_type must be an OrderType")
         if not isinstance(self.status, OrderStatus):
             raise DomainValidationError("status must be an OrderStatus")
-        _require_finite_decimal(self.size, "size")
-        _require_finite_decimal(self.leverage, "leverage")
-        _require_finite_decimal(self.margin, "margin")
-        _require_finite_decimal(self.commission, "commission")
-        _require_non_empty_string(self.client_request_id, "client_request_id")
+        _require_finite_positive_decimal(self.size, "size")
+        _require_int_not_bool(self.leverage, "leverage")
+        if self.leverage <= 0:
+            raise DomainValidationError("leverage must be positive")
+        _require_finite_non_negative_decimal(self.margin, "margin")
+        _require_finite_non_negative_decimal(self.commission, "commission")
+        _require_finite_decimal(self.pnl, "pnl")
+        _require_int_not_bool(self.version, "version")
+        if self.version <= 0:
+            raise DomainValidationError("version must be positive")
         for name, value in (
             ("entry_price", self.entry_price),
             ("pending_price", self.pending_price),
+            ("exit_price", self.exit_price),
             ("take_profit", self.take_profit),
             ("stop_loss", self.stop_loss),
         ):
-            _optional_finite_decimal(value, name)
+            _optional_finite_positive_decimal(value, name)
+        if self.client_request_id is not None:
+            _require_non_empty_string(self.client_request_id, "client_request_id")
+        _optional_uuid(self.execution_request_id, "execution_request_id")
+        if self.close_reason is not None and not isinstance(self.close_reason, CloseReason):
+            raise DomainValidationError("close_reason must be a CloseReason")
+        if self.cancel_reason is not None:
+            _require_non_empty_string(self.cancel_reason, "cancel_reason")
+        if self.reject_reason is not None:
+            _require_non_empty_string(self.reject_reason, "reject_reason")
+        _optional_uuid(self.liquidation_id, "liquidation_id")
+        _optional_aware_utc(self.filled_at, "filled_at")
+        _optional_aware_utc(self.closed_at, "closed_at")
 
 
 @dataclass(frozen=True, slots=True)
 class Instrument:
-    """Validated immutable instrument metadata.
+    """Validated immutable instrument metadata aligned with ``public.instruments``.
 
-    Carries the confirmed instrument properties referenced by order processing:
-    ``symbol``, ``min_size``, ``max_size``, ``step_size`` and ``price_precision``.
-    ``contract_size`` is intentionally absent: no existing contract or document
-    establishes it, so it is reported as unresolved rather than guessed (Phase
-    5.1). The symbol is validated only as a non-empty string: the seven-symbol
-    worker catalog must not be hardcoded here.
+    Field set follows the confirmed ``public.instruments`` table: ``symbol``,
+    ``display_name``, ``kind``, ``min_size``, ``max_size``, ``step_size``,
+    ``price_precision``, ``contract_size`` and ``enabled``.
 
-    Size metadata must be positive finite Decimals and precision a non-negative
-    integer; ``min_size <= max_size`` is a structural sanity invariant. Exact
-    SQL-enforced bounds remain to be confirmed.
+    Confirmed SQL CHECK constraints implemented here:
+
+    - ``kind`` is one of crypto/metal/oil/index;
+    - ``0 <= price_precision <= 10`` (integer, booleans rejected);
+    - ``min_size > 0``, ``step_size > 0`` and ``contract_size > 0``;
+    - ``max_size >= min_size``;
+    - ``enabled`` is a strict boolean.
+
+    The symbol is validated only as a non-empty string: the seven-symbol worker
+    catalog is not hardcoded here. No additional rules (for example a size-step
+    alignment check) are invented without a confirmed contract.
     """
 
     symbol: str
+    display_name: str
+    kind: InstrumentKind
     min_size: Decimal
     max_size: Decimal
     step_size: Decimal
     price_precision: int
+    contract_size: Decimal
+    enabled: bool
 
     def __post_init__(self) -> None:
         _require_non_empty_string(self.symbol, "symbol")
+        _require_non_empty_string(self.display_name, "display_name")
+        if not isinstance(self.kind, InstrumentKind):
+            raise DomainValidationError("kind must be an InstrumentKind")
         _require_finite_positive_decimal(self.min_size, "min_size")
         _require_finite_positive_decimal(self.max_size, "max_size")
         _require_finite_positive_decimal(self.step_size, "step_size")
-        if (
-            isinstance(self.price_precision, bool)
-            or not isinstance(self.price_precision, int)
-            or self.price_precision < 0
-        ):
-            raise DomainValidationError("price_precision must be a non-negative integer")
+        _require_int_not_bool(self.price_precision, "price_precision")
+        if not 0 <= self.price_precision <= 10:
+            raise DomainValidationError("price_precision must be between 0 and 10 inclusive")
+        _require_finite_positive_decimal(self.contract_size, "contract_size")
+        _require_bool(self.enabled, "enabled")
         if self.min_size > self.max_size:
             raise DomainValidationError("min_size must be less than or equal to max_size")

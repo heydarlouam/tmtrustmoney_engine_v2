@@ -28,12 +28,16 @@ engine only.
 > root and lifecycle via `app/price_feed_component.py`: a bounded startup
 > readiness wait that continues degraded on timeout, a required `price_feed`
 > health check with a five-way classification, and automatic recovery to
-> `running` when all seven symbols become fresh. Phase 5.1 added the pure domain
-> entities — `Account`/`AccountSnapshot` (confirmed completion-snapshot fields),
-> `Order` (confirmed `complete_order_event_v2` contract surface), `Instrument`
-> (metadata, no hardcoded catalog) and the SQL-evidenced enums — all immutable
-> with `Decimal`-only, finite, nullable-aware validation. All trading,
-> order, financial and liquidation logic remain pending.
+> `running` when all seven symbols become fresh. Phase 5.1 added pure domain
+> entities aligned with the confirmed Supabase tables — `Account`/`AccountSnapshot`,
+> `Order`, `Instrument` and the SQL-evidenced enums — with the confirmed CHECK
+> constraints enforced (positive size/leverage/order version, non-negative
+> margin/commission and used_margin/pending_margin, other snapshot signs
+> unrestricted, unrestricted PnL, positive optional prices, instrument
+> kind/contract_size/enabled and price precision 0–10), all immutable with
+> `Decimal`-only, finite, nullable-aware validation. All trading, order,
+> financial and liquidation logic remain
+> pending.
 > See [docs/ROADMAP.md](docs/ROADMAP.md) for the current state.
 
 ## Architecture in one paragraph

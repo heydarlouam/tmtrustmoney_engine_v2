@@ -493,42 +493,79 @@ report readiness from connection status alone.
 ## D-025 — Phase 5.1 domain entities: confirmed surface, no speculation
 
 **Decision:** Phase 5.1 introduces exactly the pure domain entities whose field
-sets and enum vocabularies are established by the confirmed contracts, and no
-more:
+sets, vocabularies and CHECK constraints are established by the actual Supabase
+table definitions (`public.orders`, `public.instruments`, `trading_accounts`),
+and no more:
 
-- `AccountSnapshot` / `Account` (UUID identity) mirror the confirmed
+- `AccountSnapshot` / `Account` — `AccountSnapshot` mirrors the confirmed
   `p_account_snapshot` JSONB shape (`balance`, `equity`, `floating_pnl`,
   `used_margin`, `free_margin`, `pending_margin` as `Decimal`, `margin_level`
-  nullable) and the `p_account_id` UUID of `enqueue_liquidation_v2`. No sign or
-  cross-field constraints are added: the SQL contracts do not confirm them.
-- `Order` carries the `complete_order_event_v2` contract surface (id, symbol,
-  side, order type, size, status, leverage, margin, commission,
-  client_request_id, nullable entry/pending/take-profit/stop-loss prices). Only
-  structural validation is applied; sign, ordering and cross-field constraints
-  are deferred to order validation (Q-009).
-- `Instrument` carries `symbol`, `min_size`, `max_size`, `step_size`,
-  `price_precision`; the symbol is validated as a non-empty string only, so the
-  seven-symbol catalog is not hardcoded. `contract_size` is omitted until
-  established (Q-009).
-- Enums `OrderSide` (`buy`/`sell`), `OrderType`
-  (`market`/`limit`/`stop`) and `OrderStatus`
-  (`open`/`pending`/`rejected`/`cancelled`/`closed`) are restricted to the
-  SQL-evidenced values. No state-transition machine is implemented because no
-  transitions are confirmed.
+  nullable) and enforces the confirmed CHECK constraints: `used_margin >= 0`
+  and `pending_margin >= 0`. `balance`, `equity`, `floating_pnl`,
+  `free_margin` and `margin_level` remain sign-unrestricted because the
+  liquidation contract permits negative balance/equity/free_margin. `Account`
+  adds the confirmed `trading_accounts` state fields (UUID `user_id`, integer
+  `leverage` (CHECK `leverage > 0`, booleans rejected), `liquidation_status`
+  active/liquidating/liquidated, `is_active`, nullable `liquidated_at` /
+  `liquidation_id`). No other cross-field financial constraints are added: the
+  SQL contracts do not confirm them.
+- `Order` mirrors the confirmed `public.orders` table and enforces its CHECK
+  constraints: `size > 0`, `leverage > 0` (integer, booleans rejected),
+  `version > 0` (integer, booleans rejected), `margin >= 0`,
+  `commission >= 0`, positive finite optional prices, and an unrestricted-sign
+  `pnl`. `client_request_id` is nullable (persisted); the
+  stricter new-order `place_order_v2` requirement lives in the integration-layer
+  request contract. Additional persisted/identity fields (`account_id`,
+  `user_id`, `execution_request_id`, `version`, `close_reason`,
+  `cancel_reason`, `reject_reason`, `liquidation_id`, `filled_at`, `closed_at`,
+  `exit_price`) are carried so persisted rows can be restored and managed.
+- `Instrument` mirrors the confirmed `public.instruments` table: `symbol`,
+  `display_name`, `kind` (crypto/metal/oil/index), `min_size`/`max_size`/
+  `step_size`/`contract_size` (positive finite Decimals), `price_precision`
+  (integer 0..10) and `enabled` (strict boolean). The symbol is validated as a
+  non-empty string only; the seven-symbol catalog is not hardcoded.
+- Enums `OrderSide`, `OrderType`, `OrderStatus`, `CloseReason`, `InstrumentKind`,
+  `LiquidationStatus` are restricted to the SQL-evidenced values. No
+  state-transition machine is implemented because no transitions are confirmed.
 - No `Position` entity: an independent position concept is not established by
   the current architecture, so none is invented (Q-008).
 - No new error/rejection taxonomy: `DomainValidationError` remains the single
   domain error; a rejection-reason taxonomy belongs to order validation.
 
-**Why:** the repository has no evidence for additional fields, statuses or
-transitions (Q-007 remains open for the completion-result key shapes), and the
-task rules forbid inferring missing database fields or inventing business rules.
-Anything not confirmable is recorded as an open question instead of a guess.
+**Why:** the repository's source of truth for Phase 5.1 is now the confirmed SQL
+schema, not inferred shapes. Anything not confirmable is recorded as an open
+question (Q-009) instead of a guess.
 
 **Constraint:** later phases must extend these models only from confirmed SQL
 contracts. In particular, account state (Phase 5.2+) must not assume sign
-constraints on the snapshot fields, and order validation must not assume
+constraints on the snapshot fields beyond the confirmed non-negative
+`used_margin` / `pending_margin`, and order validation must not assume
 transitions that are not confirmed.
+
+## D-026 — Confirmed SQL constraints vs Engine-level business rules
+
+**Decision:** the domain models enforce exactly the constraints confirmed by the
+actual Supabase table definitions (CHECK constraints, typings, nullability,
+vocabularies). Engine-level business rules that are not confirmed are NOT
+enforced in the domain models:
+
+- order lifecycle transitions and cross-field ordering rules (for example
+  `pending_price` required for limit/stop orders);
+- quantisation/step-alignment of order sizes and prices (only the confirmed
+  `min_size <= max_size` and the positive bounds are enforced);
+- additional sign/cross-field rules on account snapshot fields beyond the
+  confirmed non-negative `used_margin` / `pending_margin` (for example any
+  relationship between `equity`, `balance`, `free_margin` and margin usage) —
+  no such constraint is confirmed.
+
+**Why:** conflating unconfirmed business rules with confirmed DB contracts would
+make the domain layer silently enforce guesses. Keeping the two separate keeps
+the models faithful to the source of truth and leaves Phase 5.2 free to define
+engine rules.
+
+**Constraint:** any future engine-level rule must be documented as such and
+implemented where it belongs (order validation, financial processing), not
+smuggled into the validated models.
 
 ## Open questions
 
@@ -637,23 +674,24 @@ implement a `Position` entity — an open order and a separate position are not
 treated as interchangeable. Confirm whether the platform stores positions as a
 distinct concept (and their fields) before any position model is added.
 
-### Q-009 — Domain value constraints (signs and quantisation) and instrument metadata source
+### Q-009 — Remaining engine-level domain value rules
 
-Phase 5.1 validates only confirmed structural rules: `Decimal`-only, finite,
-nullable optionals, enum membership, UUID identity, non-empty strings, and the
-instrument size/precision structural invariants (positive finite min/step/max,
-non-negative integer precision, `min_size <= max_size`). Still open and not
-enforced:
+The confirmed SQL constraints are now enforced in the domain models (D-025 /
+D-026): order signs (`size > 0`, `leverage > 0`, `version > 0`, `margin >= 0`,
+`commission >= 0`, positive optional prices, unrestricted PnL), instrument
+bounds (`contract_size`, kind vocabulary, `price_precision` 0..10, enabled), and
+account state (`leverage > 0`, non-negative `used_margin` / `pending_margin`;
+`balance`/`equity`/`floating_pnl`/`free_margin`/`margin_level` unrestricted).
+Still open and intentionally not enforced:
 
-- sign constraints for order `size`, `leverage`, `margin`, `commission` and the
-  account snapshot fields (e.g. must `size` and `margin` be positive? can
-  `equity` or `floating_pnl` go negative?);
-- quantisation/step alignment of order sizes and prices;
-- the exact SQL-enforced bounds of the instrument metadata fields, and the
-  source of the `min_size`/`max_size`/`step_size`/`price_precision` values;
-- whether the order records (and completion results) carry `contract_size` or
-  other unconfirmed fields, and the exact `complete_order_event_v2` result keys
-  (Q-007).
+- order lifecycle transitions and cross-field ordering rules (for example
+  `pending_price` required for limit/stop orders);
+- quantisation/step-alignment of order sizes and prices (no confirmed rule);
+- additional sign/cross-field rules on account snapshot fields beyond the
+  confirmed non-negative `used_margin` / `pending_margin` (negative
+  balance/equity/free_margin are permitted by the liquidation contract);
+- the exact `complete_order_event_v2`/new-order result key shapes and how order
+  rows map to the persisted `public.orders` columns (Q-007).
 
 Record these as decisions before the validation phase consumes them; they are
 not invented in code.

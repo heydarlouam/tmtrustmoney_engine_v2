@@ -190,18 +190,26 @@ Still open in Phase 4:
 
 Phase 5.1 (domain entities) — **Done**:
 
-- [x] Immutable, validated domain entities in `domain/models.py`: `Account` /
-      `AccountSnapshot` (confirmed completion-snapshot fields plus UUID identity),
-      `Order` (confirmed `complete_order_event_v2` contract surface with nullable
-      optional prices), `Instrument` (metadata; no hardcoded catalog), and
-      SQL-evidenced enums `OrderSide` / `OrderType` / `OrderStatus`
+- [x] Immutable, validated domain entities in `domain/models.py` aligned with
+      the confirmed Supabase tables (`public.orders`, `public.instruments`,
+      `trading_accounts`): `Account` / `AccountSnapshot`, `Order`, `Instrument`
+      and the SQL-evidenced enums `OrderSide` / `OrderType` / `OrderStatus` /
+      `CloseReason` / `InstrumentKind` / `LiquidationStatus`
+- [x] Confirmed SQL CHECK constraints enforced: integer positive leverage,
+      positive order version, positive size, non-negative margin/commission,
+      unrestricted PnL, positive optional prices, nullable persisted
+      client_request_id, instrument kind / contract_size / enabled /
+      price_precision 0–10, account state fields, non-negative used_margin /
+      pending_margin (other snapshot signs unrestricted)
+- [x] Schema-alignment correction (Phase 5.1) applied after receiving the actual
+      Supabase table definitions
 - [x] No position entity: an independent position concept is not established by
       the current architecture; documented as unresolved (Q-008)
 - [x] No new domain error types: `DomainValidationError` remains the single
       domain error; rejection-reason taxonomy deferred to order validation
 - [x] Unit tests for every model and validation rule (no network access)
-- [x] Documentation updates (ARCHITECTURE, DECISIONS D-025 / Q-008 / Q-009,
-      CHANGELOG, README)
+- [x] Documentation updates (ARCHITECTURE, DECISIONS D-025 / D-026 / Q-008 /
+      Q-009, CHANGELOG, README)
 
 Still planned in Phase 5:
 

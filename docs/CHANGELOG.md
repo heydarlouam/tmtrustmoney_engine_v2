@@ -9,7 +9,55 @@ in `ROADMAP.md`, not here.
 
 ## [Unreleased]
 
-### Phase 5.1 — Domain entities
+### Phase 5.1 — Supabase schema alignment correction
+
+Aligns the Phase 5.1 domain models with the actual Supabase table definitions
+(`public.orders`, `public.instruments`, `trading_accounts`) and their CHECK
+constraints. Domain-only change: no SQL, Supabase, Cloudflare Worker, Flutter,
+financial, runtime or dependency changes; no network access in code or tests.
+
+#### Changed
+
+- `Order`:
+  - `leverage` is now an `int` (`> 0`, booleans rejected) instead of `Decimal`;
+  - `version` must be a positive integer (`> 0`, booleans rejected);
+  - `size` must be positive (`> 0`); `margin` and `commission` non-negative;
+  - added `pnl` (`Decimal`, sign unrestricted);
+  - optional prices (`entry_price`, `pending_price`, `exit_price`,
+    `take_profit`, `stop_loss`) must be positive finite Decimals when present;
+  - `client_request_id` is now nullable (the persisted row allows null; the
+    stricter new-order `place_order_v2` requirement stays in the request
+    contract);
+  - added confirmed persistence/identity fields: `account_id`, `user_id`,
+    `execution_request_id`, `version`, `close_reason` (vocabulary
+    manual/take_profit/stop_loss/liquidation), `cancel_reason`,
+    `reject_reason`, `liquidation_id`, `filled_at`, `closed_at`.
+- `Instrument`:
+  - added `display_name`, `kind` (crypto/metal/oil/index), `contract_size`
+    (positive finite Decimal) and `enabled` (strict boolean);
+  - `price_precision` bounded to 0..10 inclusive, booleans rejected.
+- `AccountSnapshot`:
+  - `used_margin` and `pending_margin` must be non-negative (`>= 0`) finite
+    Decimals; `balance`, `equity`, `floating_pnl`, `free_margin` and
+    `margin_level` remain sign-unrestricted (the liquidation contract permits
+    negative balance/equity/free_margin).
+- `Account`:
+  - added `user_id` (UUID), `leverage` (`int` `> 0`, booleans rejected),
+    `liquidation_status` (active/liquidating/liquidated), `is_active`
+    (strict boolean), and nullable `liquidated_at` / `liquidation_id`.
+- New enums `CloseReason`, `InstrumentKind`, `LiquidationStatus`.
+
+#### Notes
+
+- Confirmed SQL constraints are enforced in the domain models; engine-level
+  business rules that are not confirmed (transitions, quantisation/step
+  alignment, additional account snapshot sign/cross-field rules beyond the
+  confirmed non-negative `used_margin` / `pending_margin`) remain deferred
+  (D-026).
+- No `Position` model was added; the design point stays unresolved (Q-008).
+- Decisions D-025/D-026 and open questions Q-008/Q-009 updated; tests updated.
+
+### Phase 5.1 — Domain entities (original record; superseded by the schema-alignment correction above)
 
 Implements the pure domain models required by the later account-state, order-
 validation, event-processing and financial phases. No Supabase, Cloudflare
