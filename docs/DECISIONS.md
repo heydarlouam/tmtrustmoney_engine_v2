@@ -443,6 +443,53 @@ only after a valid `connected` handshake — `service` must equal
 `trustmoney-price-hub` and `provider` must equal `BiQuote` — never merely on
 socket open.
 
+## D-024 — Price feed lifecycle and health architecture
+
+**Decision:** the price feed (Phase 4.5) is wired as one app-layer component,
+`PriceFeedComponent`, built in the composition root together with exactly one
+`MarketState` shared with exactly one `PriceFeedClient`. It implements the
+existing `LifecycleComponent` protocol and reports a single required health check,
+`price_feed`, through the existing `HealthMonitor`; no parallel health system is
+introduced.
+
+Startup performs a bounded initial readiness wait using
+`TM_PRICE_STARTUP_TIMEOUT_SECONDS` (default 15 s). If all seven symbols are not
+fresh by the timeout, startup continues in a degraded/not-ready state and never
+raises solely because prices are unavailable; a lightweight periodic evaluator
+keeps the check fresh and automatically reports recovery (back to `running`)
+once all seven symbols become fresh. Entering `running` immediately reconciles
+already-recorded required checks, so an unhealthy check recorded during the
+startup wait degrades the engine right away instead of leaving a transient
+`running` window.
+
+The `price_feed` check is classified in this fixed order, and an open WebSocket
+alone is never readiness:
+
+1. `disconnected` — no open WebSocket;
+2. `awaiting handshake` — connected but no valid worker `connected` handshake;
+3. `missing symbols` — supported symbols without any stored quote, named;
+4. `stale symbols` — stored quotes older than
+   `TM_PRICE_STALENESS_SECONDS`, named;
+5. `ready` — all seven supported symbols have a fresh quote.
+
+`PriceFeedClient.is_handshaken` reflects successful worker handshake state: it
+becomes true only after a valid `connected` handshake (`service` =
+`trustmoney-price-hub`, `provider` = `BiQuote`) and false when the connection is
+closed, lost, or replaced.
+
+**Why:** the engine must never treat an open socket as usable data, and a single
+aggregate required check keeps health simple while the reason string distinguishes
+the failure mode. Continuing degraded (rather than failing startup) lets the
+engine boot and recover once prices arrive, matching the monitor's existing
+DEGRADED→RUNNING contract.
+
+**Constraint:** `price_feed` is a required check, so the engine is not ready
+until all seven symbols are fresh; fresh individual symbols remain usable even
+when another symbol is missing or stale. Diagnostic reasons name symbols and must
+never include feed tokens, secrets, authorization headers or sensitive
+connection details. Do not spin up a second health/readiness system, and do not
+report readiness from connection status alone.
+
 ## Open questions
 
 ### Q-001 — Dependency pinning strategy

@@ -591,3 +591,80 @@ def test_start_during_stop_does_not_create_second_receive_loop(
         _assert_no_orphan_tasks()
 
     asyncio.run(scenario())
+
+
+def test_handshake_state_false_before_any_connection() -> None:
+    client = _client(make_state())
+    assert client.is_handshaken is False
+
+
+def test_open_socket_alone_does_not_set_handshake(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A socket that opens and stays quiet must never count as handshaken.
+    async def scenario() -> None:
+        connect_factory = FlakyConnect([("ok", [], False)])
+        monkeypatch.setattr(pf, "connect", connect_factory)
+        client = _client(make_state())
+        await client.start()
+        await _pump()
+        assert client.is_connected
+        assert client.is_handshaken is False
+        await client.stop()
+
+    asyncio.run(scenario())
+
+
+def test_valid_connected_handshake_sets_handshake(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def scenario() -> None:
+        connect_factory = FlakyConnect([("ok", [SNAPSHOT_JSON], False)])
+        monkeypatch.setattr(pf, "connect", connect_factory)
+        client = _client(make_state())
+        await client.start()
+        await _pump()
+        assert client.is_handshaken is True
+        await client.stop()
+        assert client.is_handshaken is False
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "handshake_json",
+    [INVALID_CONNECTED_JSON, WRONG_SERVICE_CONNECTED_JSON, WRONG_PROVIDER_CONNECTED_JSON],
+)
+def test_invalid_or_mismatched_handshake_never_sets_flag(
+    monkeypatch: pytest.MonkeyPatch, handshake_json: str
+) -> None:
+    async def scenario() -> None:
+        connect_factory = FlakyConnect([("ok", [handshake_json], False)])
+        monkeypatch.setattr(pf, "connect", connect_factory)
+        client = _client(make_state())
+        await client.start()
+        await _pump()
+        assert client.is_connected
+        assert client.is_handshaken is False
+        await client.stop()
+
+    asyncio.run(scenario())
+
+
+def test_handshake_clears_when_socket_is_lost_and_replaced(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A socket that was handshaken closes; a replacement socket opens quiet, so
+    # the handshake flag must be cleared and not carried across connections.
+    async def fake_sleep(delay: float) -> None:
+        return None
+
+    async def scenario() -> None:
+        connect_factory = FlakyConnect([("ok", [SNAPSHOT_JSON], True), ("ok", [], False)])
+        monkeypatch.setattr(pf, "connect", connect_factory)
+        client = _client(make_state())
+        await client.start()
+        await _pump()
+        assert client.connection_attempts == 2
+        assert client.is_connected
+        assert client.is_handshaken is False
+        await client.stop()
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    asyncio.run(scenario())

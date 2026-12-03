@@ -8,7 +8,7 @@ fabricated fills, no "close enough" float math. This repository holds the Python
 engine only.
 
 > **Status: Supabase integration (Phase 2) + event-processing RPC contracts
-> (Phase 3) + market data (Phase 4.2–4.4).** The foundation exists and
+> (Phase 3) + market data (Phase 4.2–4.5).** The foundation exists and
 > is tested (configuration, logging, six-state health, lifecycle, entry point),
 > as does the Supabase boundary: confirmed RPC contracts, a typed client with
 > classified errors, bounded timeouts and idempotent retries, service-role
@@ -24,8 +24,11 @@ engine only.
 > as the only authoritative price source; reconnect backoff resets only after a
 > valid `connected` handshake (strict worker identity: `service`=
 > `trustmoney-price-hub`, `provider`=`BiQuote`), and WebSocket connection status
-> is not freshness readiness. Health/lifecycle wiring of the client (Phase
-> 4.5) and all trading,
+> is not freshness readiness. Phase 4.5 wires the client into the composition
+> root and lifecycle via `app/price_feed_component.py`: a bounded startup
+> readiness wait that continues degraded on timeout, a required `price_feed`
+> health check with a five-way classification, and automatic recovery to
+> `running` when all seven symbols become fresh. All trading,
 > order, financial and liquidation logic remain pending.
 > See [docs/ROADMAP.md](docs/ROADMAP.md) for the current state.
 
@@ -68,7 +71,7 @@ tmtrustmoney_engine_v2/
 ├── src/tmtrustmoney_engine/
 │   ├── __main__.py             # entry point: config → logging → lifecycle
 │   ├── app/lifecycle.py        # start-up/shutdown orchestration
-│   ├── app/composition.py      # runtime wiring (health monitor + client)
+│   ├── app/composition.py      # runtime wiring (monitor + Supabase client + price feed component)
 │   ├── config/settings.py      # immutable validated settings
 │   ├── config/secrets.py       # redacting secret value type
 │   ├── domain/models.py        # market quote model (rest planned)
@@ -220,7 +223,9 @@ The health model distinguishes lifecycle state (`starting`, `running`,
 An engine that declares no required checks is never ready, so a process whose
 readiness probes are not wired cannot look ready by accident. A failing required
 check moves the state to `degraded`; it returns to `running` when the check
-passes again. `failed` is terminal for the run.
+passes again. Entering `running` immediately reconciles required checks recorded
+during `starting`, so a failed pre-startup check degrades the engine right away.
+`failed` is terminal for the run.
 
 ## Non-negotiable engineering rules
 

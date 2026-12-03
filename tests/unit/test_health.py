@@ -156,3 +156,43 @@ def test_blank_check_name_is_rejected() -> None:
 def test_blank_required_check_name_is_rejected() -> None:
     with pytest.raises(ValueError, match="must not be empty"):
         HealthMonitor(clock=FakeClock(), required_checks=("price_feed", " "))
+
+
+def test_transition_to_running_reconciles_failed_pre_startup_required_check() -> None:
+    monitor = HealthMonitor(clock=FakeClock(), required_checks=("price_feed",))
+    monitor.record_check("price_feed", healthy=False, reason="disconnected")
+    assert monitor.snapshot().state is EngineState.STARTING
+
+    monitor.set_state(EngineState.RUNNING)
+
+    snapshot = monitor.snapshot()
+    assert snapshot.state is EngineState.DEGRADED
+    assert snapshot.healthy is False
+    assert snapshot.ready is False
+    assert snapshot.checks["price_feed"].reason == "disconnected"
+
+
+def test_transition_to_running_stays_running_when_required_checks_passed() -> None:
+    monitor = HealthMonitor(clock=FakeClock(), required_checks=("price_feed",))
+    monitor.record_check("price_feed", healthy=True)
+    assert monitor.snapshot().state is EngineState.STARTING
+
+    monitor.set_state(EngineState.RUNNING)
+
+    snapshot = monitor.snapshot()
+    assert snapshot.state is EngineState.RUNNING
+    assert snapshot.healthy is True
+    assert snapshot.ready is True
+
+
+@pytest.mark.parametrize(
+    "target",
+    [EngineState.FAILED, EngineState.STOPPING, EngineState.STOPPED],
+)
+def test_transition_to_terminal_states_is_not_reconciled(target: EngineState) -> None:
+    monitor = HealthMonitor(clock=FakeClock(), required_checks=("price_feed",))
+    monitor.record_check("price_feed", healthy=False)
+
+    monitor.set_state(target)
+
+    assert monitor.snapshot().state is target

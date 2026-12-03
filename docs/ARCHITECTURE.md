@@ -60,9 +60,11 @@ Current state: implemented with component tracking, reverse cleanup and the
 failure semantics above; component wiring is added in later phases.
 
 `app/composition.py` is the composition root: it builds the health monitor, the
-Supabase client and the `Application`, and it is the only place where
-infrastructure is constructed. Adding a component means adding it there, not in
-the bootstrap.
+Supabase client, the price feed component (client + shared `MarketState` +
+health) and the `Application`, and it is the only place where infrastructure is
+constructed. Adding a component means adding it there, not in the bootstrap.
+Components are wired in dependency order: Supabase client first, then the price
+feed component.
 
 `__main__.py` is the bootstrap: it loads `Settings`, configures logging, calls
 `build_application(settings)` and owns signal handling. It contains no wiring.
@@ -162,8 +164,17 @@ no per-tick Supabase writes or polling. The client sends no authentication
 header in this phase: the deployed worker's accepted header name is not yet
 verified, so the configured `TM_PRICE_FEED_TOKEN` is left unused.
 
-Current state: client implemented (Phase 4.4) against a mocked WebSocket; health
-integration and lifecycle wiring planned (Phase 4.5).
+Current state: client implemented (Phase 4.4) against a mocked WebSocket.
+`app/price_feed_component.py` (Phase 4.5) wraps the client, the shared
+`MarketState` and the health monitor into a lifecycle component: `start()` runs a
+bounded initial readiness wait (`TM_PRICE_STARTUP_TIMEOUT_SECONDS`, default 15 s)
+and continues degraded on timeout without raising; a lightweight periodic
+evaluator re-evaluates per-symbol freshness and reports the required
+`price_feed` health check, automatically moving the engine back to `running`
+when all seven symbols become fresh. The health monitor reconciles
+already-recorded required checks when the application enters `running`, so the
+engine is `degraded` immediately on startup completion (no evaluator tick
+needed). Shutdown cancels and awaits the evaluator and then stops the client.
 
 ### State (`state/`)
 
@@ -429,7 +440,10 @@ It performs no I/O itself.
 
 States: `starting`, `running`, `degraded`, `stopping`, `stopped`, `failed`. A
 failing required check moves `running` to `degraded` and back again when it
-passes; `failed` is terminal for the run.
+passes; `failed` is terminal for the run. Transitioning into `running`
+immediately reconciles already-recorded required checks, so an unhealthy check
+recorded while `starting` degrades the engine the moment startup completes —
+there is no transient healthy/ready `running` window.
 
 Health and readiness are separate properties of a snapshot:
 
@@ -443,8 +457,15 @@ are diagnostic text and must not contain secrets.
 
 Current state: implemented (states, degradation, readiness, per-check results).
 The `supabase` check is declared as required and reported by `SupabaseClient`
-after each round trip. Other checks are registered as the components that own
-them land; until then the engine is running but not ready, which is accurate.
+after each round trip. The `price_feed` check is declared as required and
+reported by `PriceFeedComponent` (Phase 4.5) with a five-way classification, in
+priority order: `disconnected` (no open WebSocket), `awaiting handshake`
+(connected but no valid worker `connected` handshake), `missing symbols` /
+`stale symbols` (per-symbol freshness against `TM_PRICE_STALENESS_SECONDS`, with
+the affected symbols named), and `ready` when all seven supported symbols have a
+fresh quote. An open WebSocket alone is never readiness. A failing required check
+degrades `running` to `degraded`; when all seven symbols become fresh the check
+passes and the engine returns to `running`.
 
 ### Logging (`logging/`)
 

@@ -155,11 +155,34 @@ Phase 4.4 (price feed client) — **Done**:
       with no orphan tasks or sockets
 - [x] Documentation updates (ARCHITECTURE, ROADMAP, DECISIONS, CHANGELOG, README)
 
-Remaining in Phase 4 (Phase 4.5):
+Phase 4.5 (price feed lifecycle & health) — **Done**:
 
-- [ ] Price feed readiness and health integration: register a price-feed check
-      with the health monitor and wire the client into `app/` lifecycle and
-      composition (start/stop, startup timeout, degraded/ready reporting)
+- [x] `PriceFeedClient.is_handshaken` property: true only after a valid worker
+      `connected` handshake (strict identity: `service`=`trustmoney-price-hub`,
+      `provider`=`BiQuote`), never on socket open; cleared when the connection is
+      closed, lost, or replaced
+- [x] `app/price_feed_component.py`: lifecycle component wrapping the client, one
+      shared `MarketState` and the health monitor; bounded startup readiness wait
+      (`TM_PRICE_STARTUP_TIMEOUT_SECONDS`) that continues degraded on timeout
+      without raising; lightweight periodic evaluator re-evaluating freshness and
+      reporting recovery
+- [x] Required `price_feed` health check with a five-way classification
+      (`disconnected`, `awaiting handshake`, `missing symbols`, `stale symbols`,
+      `ready`), naming affected symbols and never leaking tokens/secrets
+- [x] Composition root wiring: one `MarketState` shared by client and component,
+      one client, one component, registered as required; dependency order
+      Supabase client first, then price feed component; inconsistent injected
+      monitor/state/component relationships rejected
+- [x] Unit tests for the component (classification, startup completes
+      fresh/timeout-degraded, DEGRADED→RUNNING recovery, fresh-symbol usability,
+      evaluator cancellation, repeated stop, partial-startup cleanup, no orphan
+      tasks, no secret leakage), the handshake property, updated composition and
+      entry-point tests (short subprocess startup timeout)
+- [x] Documentation updates (ARCHITECTURE, ROADMAP, DECISIONS D-024, CHANGELOG,
+      README); no Supabase, Worker, Flutter or trading changes
+
+Still open in Phase 4:
+
 - [ ] Verify the deployed worker's accepted header name before any auth header
       is sent; the configured `TM_PRICE_FEED_TOKEN` stays unused until then
 

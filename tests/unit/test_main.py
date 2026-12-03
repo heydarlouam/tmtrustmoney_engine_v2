@@ -178,6 +178,7 @@ def _engine_environment() -> dict[str, str]:
             "TM_SUPABASE_SERVICE_KEY": "subprocess-secret-key",
             "TM_PRICE_FEED_URL": "wss://price-feed.example/ws",
             "TM_ENGINE_ID": "engine-subprocess",
+            "TM_PRICE_STARTUP_TIMEOUT_SECONDS": "0.5",
             "PYTHONPATH": str(SRC_ROOT),
         }
     )

@@ -107,11 +107,17 @@ class HealthMonitor:
         """Move to a new lifecycle state.
 
         Entering ``STARTING`` restarts the uptime measurement, so a restarted
-        application does not report the uptime of the previous run.
+        application does not report the uptime of the previous run. Entering
+        ``RUNNING`` immediately reconciles already-recorded required checks, so
+        an unhealthy check recorded while ``STARTING`` degrades the engine
+        (``DEGRADED``) the moment it becomes running instead of leaving a
+        transient healthy/ready ``RUNNING`` window.
         """
         if state is EngineState.STARTING:
             self._started_at = self._clock()
         self._state = state
+        if state is EngineState.RUNNING:
+            self._refresh_degradation()
 
     def record_check(self, name: str, *, healthy: bool, reason: str | None = None) -> None:
         """Record the outcome of the named readiness check.

@@ -178,6 +178,7 @@ class PriceFeedClient:
         self._stopped = False
         self._shutting_down = False
         self._connected = False
+        self._handshaken = False
         self._connection_attempts = 0
         self._last_error: BaseException | None = None
 
@@ -185,6 +186,11 @@ class PriceFeedClient:
     def wss_url(self) -> str:
         """The configured worker WebSocket endpoint."""
         return self._url
+
+    @property
+    def state(self) -> MarketState:
+        """The market state this client publishes quotes into."""
+        return self._state
 
     @property
     def is_running(self) -> bool:
@@ -195,6 +201,17 @@ class PriceFeedClient:
     def is_connected(self) -> bool:
         """Whether a WebSocket is currently open (not a freshness signal)."""
         return self._connected
+
+    @property
+    def is_handshaken(self) -> bool:
+        """Whether a valid worker ``connected`` handshake was received.
+
+        True only after a handshake whose identity is exactly ``service`` =
+        ``"trustmoney-price-hub"`` and ``provider`` = ``"BiQuote"``; opening the
+        WebSocket alone never sets it, and it is cleared when the connection is
+        closed, lost, or replaced. It is not a freshness signal.
+        """
+        return self._handshaken
 
     @property
     def connection_attempts(self) -> int:
@@ -258,6 +275,7 @@ class PriceFeedClient:
             try:
                 async with connect(self._url, open_timeout=self._connect_timeout) as ws:
                     self._connected = True
+                    self._handshaken = False
                     logger.info(
                         "price feed connected",
                         extra={"url": self._url, "attempt": self._connection_attempts},
@@ -283,6 +301,7 @@ class PriceFeedClient:
                 )
             finally:
                 self._connected = False
+                self._handshaken = False
             if self._stop_requested():
                 break
             try:
@@ -378,4 +397,5 @@ class PriceFeedClient:
                 "snapshot_entries": snapshot_entries,
             },
         )
+        self._handshaken = True
         return True

@@ -9,6 +9,53 @@ in `ROADMAP.md`, not here.
 
 ## [Unreleased]
 
+### Phase 4.5 — Price feed lifecycle & health integration
+
+Wires the market data client into the application composition root, lifecycle
+and health monitor. No Supabase, Cloudflare Worker, Flutter, trading, financial
+or order logic changed; no dependencies added; no network access in code or
+tests.
+
+#### Added
+
+- `PriceFeedClient.is_handshaken` property: true only after a valid worker
+  `connected` handshake (strict identity: `service`=`trustmoney-price-hub`,
+  `provider`=`BiQuote`), never on socket open; cleared when the connection is
+  closed, lost, or replaced.
+- `app/price_feed_component.py`: `PriceFeedComponent` — implements
+  `LifecycleComponent`, shares exactly one `MarketState` with the client, runs a
+  bounded initial readiness wait (`TM_PRICE_STARTUP_TIMEOUT_SECONDS`, default
+  15 s) that continues degraded on timeout without raising, and runs a periodic
+  evaluator that reports the required `price_feed` health check (five-way
+  classification: disconnected / awaiting handshake / missing symbols / stale
+  symbols / ready) and automatically reports recovery when all seven symbols
+  become fresh. Shutdown cancels and awaits the evaluator before stopping the
+  client; safe under repeated stop and partial startup failure.
+- Composition root wiring: one `MarketState`, one `PriceFeedClient`, one
+  `PriceFeedComponent`; `price_feed` registered as a required check; dependency
+  order Supabase client first, then price feed component; inconsistent injected
+  monitor/state/component relationships rejected.
+- Tests: `tests/unit/test_price_feed_component.py` (classification, startup
+  completes-fresh, startup-timeout degraded without raising, DEGRADED→RUNNING
+  recovery, fresh-symbol usability while another is stale, evaluator
+  cancellation/await during stop, repeated stop, partial-startup cleanup, no
+  orphan tasks, no secret/token leakage in reasons); `is_handshaken` tests in
+  `test_price_feed_client.py`; updated `test_composition.py` and `test_main.py`
+  (short subprocess startup timeout).
+- Decisions D-024; ARCHITECTURE, ROADMAP and README updated.
+
+#### Notes
+
+- Health ordering: `PriceFeedComponent.start()` runs while the application is
+  still `starting`; a startup timeout therefore records an unhealthy
+  `price_feed` check. Transitioning to `running` now immediately reconciles
+  already-recorded required checks, so the engine enters `DEGRADED` (not ready)
+  directly on startup completion — no evaluator tick is needed to degrade it.
+- The `price_feed` check reasons name affected symbols only; they never contain
+  feed tokens, secrets, authorization headers or connection details.
+- `TM_PRICE_FEED_TOKEN` remains unused; the deployed worker's accepted header
+  name is still unverified.
+
 ### Phase 4.4 — Price feed WebSocket client
 
 Implements the async WebSocket client for the existing Cloudflare Price Feed
