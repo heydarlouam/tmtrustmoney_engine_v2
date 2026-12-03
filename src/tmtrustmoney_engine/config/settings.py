@@ -12,6 +12,7 @@ be echoed into logs.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from collections.abc import Mapping
@@ -47,6 +48,8 @@ _ENGINE_ID_RULE: Final[str] = (
 _DEFAULT_ENVIRONMENT: Final[str] = "development"
 _DEFAULT_LOG_LEVEL: Final[str] = "INFO"
 _DEFAULT_ENGINE_ID: Final[str] = "engine-1"
+_DEFAULT_PRICE_STALENESS_SECONDS: Final[float] = 5.0
+_DEFAULT_PRICE_STARTUP_TIMEOUT_SECONDS: Final[float] = 15.0
 
 
 class ConfigurationError(RuntimeError):
@@ -64,6 +67,24 @@ class Settings:
     supabase_service_key: Secret
     price_feed_url: str
     price_feed_token: Secret | None = None
+    price_staleness_seconds: float = _DEFAULT_PRICE_STALENESS_SECONDS
+    price_startup_timeout_seconds: float = _DEFAULT_PRICE_STARTUP_TIMEOUT_SECONDS
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "price_staleness_seconds",
+            _validate_positive_finite_float(
+                "TM_PRICE_STALENESS_SECONDS", self.price_staleness_seconds
+            ),
+        )
+        object.__setattr__(
+            self,
+            "price_startup_timeout_seconds",
+            _validate_positive_finite_float(
+                "TM_PRICE_STARTUP_TIMEOUT_SECONDS", self.price_startup_timeout_seconds
+            ),
+        )
 
     @property
     def is_production(self) -> bool:
@@ -116,6 +137,16 @@ class Settings:
             supabase_service_key=Secret.from_value(values.get("TM_SUPABASE_SERVICE_KEY", "")),
             price_feed_url=_validate_url("TM_PRICE_FEED_URL", _read(values, "TM_PRICE_FEED_URL")),
             price_feed_token=_optional_secret(values, "TM_PRICE_FEED_TOKEN"),
+            price_staleness_seconds=_read_positive_finite_float(
+                "TM_PRICE_STALENESS_SECONDS",
+                values.get("TM_PRICE_STALENESS_SECONDS"),
+                _DEFAULT_PRICE_STALENESS_SECONDS,
+            ),
+            price_startup_timeout_seconds=_read_positive_finite_float(
+                "TM_PRICE_STARTUP_TIMEOUT_SECONDS",
+                values.get("TM_PRICE_STARTUP_TIMEOUT_SECONDS"),
+                _DEFAULT_PRICE_STARTUP_TIMEOUT_SECONDS,
+            ),
         )
 
 
@@ -159,6 +190,39 @@ def _optional_secret(values: Mapping[str, str], name: str) -> Secret | None:
     if not raw.strip():
         return None
     return Secret.from_value(raw)
+
+
+def _read_positive_finite_float(name: str, raw: str | None, default: float) -> float:
+    """Parse ``name`` from the environment, or return ``default`` when unset."""
+    text = (raw or "").strip()
+    if not text:
+        return default
+    try:
+        value = float(text)
+    except ValueError:
+        raise ConfigurationError(f"{name} must be a positive finite number") from None
+    return _validate_positive_finite_float(name, value)
+
+
+def _validate_positive_finite_float(name: str, value: object) -> float:
+    """Validate a positive finite duration for ``name`` and return it as ``float``.
+
+    Accepts ``int`` and ``float`` inputs and returns the normalised ``float``.
+    ``bool`` and other non-numeric inputs are rejected, as are non-finite, zero
+    and negative values. Errors name the variable and the rule, never the
+    offending value.
+    """
+    if isinstance(value, bool):
+        raise ConfigurationError(f"{name} must be a positive finite number")
+    if not isinstance(value, (int, float)):
+        raise ConfigurationError(f"{name} must be a positive finite number")
+    try:
+        number = float(value)
+    except OverflowError:
+        raise ConfigurationError(f"{name} must be a positive finite number") from None
+    if not math.isfinite(number) or number <= 0:
+        raise ConfigurationError(f"{name} must be a positive finite number")
+    return number
 
 
 def _validate_url(name: str, value: str) -> str:

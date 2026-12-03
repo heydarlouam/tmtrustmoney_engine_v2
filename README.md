@@ -8,16 +8,18 @@ fabricated fills, no "close enough" float math. This repository holds the Python
 engine only.
 
 > **Status: Supabase integration (Phase 2) + event-processing RPC contracts
-> (Phase 3).** The foundation exists and is tested (configuration, logging,
-> six-state health, lifecycle, entry point), as does the Supabase boundary:
-> confirmed RPC contracts, a typed client with classified errors, bounded
-> timeouts and idempotent retries, service-role credential handling, and the
-> refusal to invoke user-context RPCs. The 12 engine event-processing RPC
-> contracts (claim/complete/fail/renew for order, financial and liquidation
-> events) are confirmed, typed, validated and unit-tested, including the JSONB
-> Decimal/number rules. No trading, order, financial or liquidation logic is
-> implemented, and no event workers run; the pipeline is deferred until the
-> returned record schemas are confirmed. See
+> (Phase 3) + market data foundations (Phase 4.2).** The foundation exists and
+> is tested (configuration, logging, six-state health, lifecycle, entry point),
+> as does the Supabase boundary: confirmed RPC contracts, a typed client with
+> classified errors, bounded timeouts and idempotent retries, service-role
+> credential handling, and the refusal to invoke user-context RPCs. The 12
+> engine event-processing RPC contracts (claim/complete/fail/renew for order,
+> financial and liquidation events) are confirmed, typed, validated and
+> unit-tested, including the JSONB Decimal/number rules. Phase 4.2 adds the
+> WebSocket runtime dependency, the immutable all-`Decimal` `MarketQuote` model
+> and the price-feed settings; the WebSocket client and in-memory market state
+> are still pending in Phase 4. No trading, order, financial or liquidation
+> logic is implemented, and no event workers run. See
 > [docs/ROADMAP.md](docs/ROADMAP.md) for the current state.
 
 ## Architecture in one paragraph
@@ -62,7 +64,7 @@ tmtrustmoney_engine_v2/
 │   ├── app/composition.py      # runtime wiring (health monitor + client)
 │   ├── config/settings.py      # immutable validated settings
 │   ├── config/secrets.py       # redacting secret value type
-│   ├── domain/models.py        # pure domain entities (planned)
+│   ├── domain/models.py        # market quote model (rest planned)
 │   ├── marketdata/client.py    # price feed client (planned)
 │   ├── state/                  # in-memory market and account state (planned)
 │   ├── orders/processor.py     # order processing (planned)
@@ -88,8 +90,10 @@ it is implemented or planned.
 - Python **3.11** (3.11.x; the package declares `>=3.11,<3.12`)
 - `pip` (any recent version) and a virtual environment
 
-One runtime dependency: `httpx` (async HTTP transport for the Supabase RPC
-boundary; see [docs/DECISIONS.md](docs/DECISIONS.md), D-016).
+Runtime dependencies: `httpx` (async HTTP transport for the Supabase RPC
+boundary; see [docs/DECISIONS.md](docs/DECISIONS.md), D-016) and `websockets`
+(WebSocket library for the Cloudflare Price Feed Worker client, added in Phase
+4.2; the client itself lands later in Phase 4).
 
 ## Setup
 
@@ -141,6 +145,8 @@ shutdown that is not completing and exits with code `5`.
 | `TM_SUPABASE_SERVICE_KEY` | yes | — | Non-blank, no line breaks; used exactly as provided | Server-side service role key (never exposed to clients) |
 | `TM_PRICE_FEED_URL` | yes | — | `ws` or `wss` only, host required, no credentials, no fragment | WebSocket endpoint of the existing price feed worker |
 | `TM_PRICE_FEED_TOKEN` | no | — | Blank means absent; otherwise used exactly as provided | Optional bearer token for the price feed worker |
+| `TM_PRICE_STALENESS_SECONDS` | no | `5.0` | Positive finite number; bool, NaN, infinity, zero and negatives rejected | A quote older than this is unavailable, never executable |
+| `TM_PRICE_STARTUP_TIMEOUT_SECONDS` | no | `15.0` | Positive finite number; bool, NaN, infinity, zero and negatives rejected | Bounded wait for initial fresh prices on startup |
 
 Validation failures name the variable and the rule, never the value. Secrets are
 never committed: `.env.example` contains placeholders only, and credentials are

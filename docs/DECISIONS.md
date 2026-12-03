@@ -436,9 +436,29 @@ the expected JSON types before Phase 6 constructs a payload.
 
 ### Q-003 — Price feed wire format
 
-The quote message schema, heartbeat behaviour and staleness tolerance of the
-existing Cloudflare worker need to be documented before the client in Phase 4 is
-written.
+Resolved. The tick contract of the existing Cloudflare worker is documented and
+matches the implemented `MarketQuote` model (Phase 4.2):
+
+- messages are either `{"type":"connected", ...}` (with an optional `prices`
+  snapshot) or `{"type":"tick", symbol, bid, ask, mid, timestamp, receivedAt,
+  source}`; bid/ask/mid arrive as JSON numbers;
+- `receivedAt` is `new Date().toISOString()` (millisecond UTC `Z` precision);
+  `timestamp` echoes an opaque upstream string or falls back to `receivedAt`;
+- the worker validates `bid > 0`, `ask >= bid`, finite numbers and membership in
+  its seven supported symbols, otherwise it drops the tick;
+- the worker sends no heartbeat to downstream clients: its heartbeat loop is
+  upstream-only (towards BiQuote), so after an upstream disconnect the socket
+  stays open silently. The engine must therefore enforce freshness itself via a
+  per-symbol staleness tolerance (default 5 s,
+  `TM_PRICE_STALENESS_SECONDS`);
+- the initial `connected` snapshot is read from durable storage and can be
+  stale (it survives worker restarts), so snapshot prices must pass the same
+  staleness filter as live ticks;
+- startup waits for initial fresh prices under a bounded timeout (default 15 s,
+  `TM_PRICE_STARTUP_TIMEOUT_SECONDS`).
+- how the engine should interpret the opaque upstream `timestamp` field
+  (including any fallback) is an open implementation decision, explicitly
+  deferred to Phase 4.4; Phase 4.2 defines no parsing or fallback policy.
 
 ### Q-004 — Margin and liquidation rules
 

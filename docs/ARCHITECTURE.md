@@ -3,8 +3,10 @@
 This document describes the components of TrustMoney Engine V2, their
 responsibilities, their boundaries and how they communicate. It reflects the
 **current** state of the repository: the foundation (configuration, logging,
-health, lifecycle) and the Supabase integration boundary are implemented; the
-trading components are described as intended design and marked as planned.
+health, lifecycle), the Supabase integration boundary, and the market data
+foundations (quote model and price settings, Phase 4.2) are implemented; the
+trading components and the WebSocket client / market state are described as
+intended design and marked as planned.
 
 ## System context
 
@@ -113,18 +115,34 @@ Rules:
 - explicit rounding/quantisation where a value must be rounded;
 - no speculative abstractions — entities are added when their rules are known.
 
-Current state: planned (Phase 5).
+The market quote value object (`MarketQuote`) is implemented (Phase 4.2): a
+frozen, all-`Decimal` snapshot (`symbol`, `bid`, `ask`, `mid`, `timestamp`,
+`received_at`, `source`) validated against the Cloudflare Price Feed Worker tick
+contract, with timestamps normalised to UTC and invalid constructions raising
+`DomainValidationError`.
+
+Current state: `MarketQuote` implemented (Phase 4.2); remaining entities planned
+(Phase 5).
 
 ### Market data (`marketdata/`)
 
-The client for the existing Cloudflare Price Feed Worker: connection, reconnect
-with bounded backoff, decoding, staleness detection and publishing accepted
-quotes into in-memory market state.
+The existing Cloudflare Price Feed Worker is the engine's sole source of market
+prices. This package will host the WebSocket client for that worker:
+connection, reconnect with bounded backoff, decoding, staleness detection and
+publishing accepted quotes into in-memory market state.
+
+Phase 4.2 laid the foundations: the `websockets` dependency, the immutable
+all-`Decimal` `MarketQuote` domain model (see above), and the price settings
+`TM_PRICE_STALENESS_SECONDS` (default 5 s) and
+`TM_PRICE_STARTUP_TIMEOUT_SECONDS` (default 15 s). Quote decoding, the client,
+market state and readiness wiring are still pending in later Phase 4 steps.
 
 Rules: never fabricate, replay or simulate prices; a stale quote is reported as
-unavailable, not used; prices are never persisted by the engine.
+unavailable, not used; prices are never persisted by the engine, and there are
+no per-tick Supabase writes or polling.
 
-Current state: planned (Phase 4).
+Current state: foundations implemented (Phase 4.2); client and market state
+planned (Phase 4).
 
 ### State (`state/`)
 

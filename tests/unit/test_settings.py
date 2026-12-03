@@ -7,6 +7,7 @@ import json
 
 import pytest
 
+from tmtrustmoney_engine.config.secrets import Secret
 from tmtrustmoney_engine.config.settings import (
     ConfigurationError,
     Settings,
@@ -172,3 +173,142 @@ def test_settings_are_immutable() -> None:
 
     with pytest.raises(AttributeError):
         settings.engine_id = "other"  # type: ignore[misc]
+
+
+def test_price_settings_defaults() -> None:
+    settings = _settings()
+
+    assert settings.price_staleness_seconds == 5.0
+    assert settings.price_startup_timeout_seconds == 15.0
+
+
+def test_price_settings_valid_overrides() -> None:
+    settings = _settings(
+        TM_PRICE_STALENESS_SECONDS="10.5",
+        TM_PRICE_STARTUP_TIMEOUT_SECONDS="20",
+    )
+
+    assert settings.price_staleness_seconds == 10.5
+    assert settings.price_startup_timeout_seconds == 20.0
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("TM_PRICE_STALENESS_SECONDS", "0"),
+        ("TM_PRICE_STALENESS_SECONDS", "-1"),
+        ("TM_PRICE_STALENESS_SECONDS", "nan"),
+        ("TM_PRICE_STALENESS_SECONDS", "inf"),
+        ("TM_PRICE_STALENESS_SECONDS", "-inf"),
+        ("TM_PRICE_STALENESS_SECONDS", "true"),
+        ("TM_PRICE_STALENESS_SECONDS", "abc"),
+        ("TM_PRICE_STARTUP_TIMEOUT_SECONDS", "0"),
+        ("TM_PRICE_STARTUP_TIMEOUT_SECONDS", "-0.5"),
+        ("TM_PRICE_STARTUP_TIMEOUT_SECONDS", "nan"),
+        ("TM_PRICE_STARTUP_TIMEOUT_SECONDS", "Infinity"),
+        ("TM_PRICE_STARTUP_TIMEOUT_SECONDS", "false"),
+    ],
+)
+def test_invalid_price_settings_are_rejected(name: str, value: str) -> None:
+    with pytest.raises(ConfigurationError, match=name):
+        _settings(**{name: value})
+
+
+def test_invalid_price_settings_do_not_echo_the_value() -> None:
+    with pytest.raises(ConfigurationError) as excinfo:
+        _settings(TM_PRICE_STALENESS_SECONDS="nan")
+
+    assert "nan" not in str(excinfo.value)
+
+
+def test_price_settings_reject_bool_and_nan_at_direct_construction() -> None:
+    with pytest.raises(ConfigurationError, match="TM_PRICE_STALENESS_SECONDS"):
+        Settings(
+            environment="development",
+            log_level="INFO",
+            engine_id="engine-1",
+            supabase_url="https://example.supabase.co",
+            supabase_service_key=Secret.from_value("service-key-value"),
+            price_feed_url="wss://price-feed.example/ws",
+            price_staleness_seconds=True,
+        )
+
+    with pytest.raises(ConfigurationError, match="TM_PRICE_STARTUP_TIMEOUT_SECONDS"):
+        Settings(
+            environment="development",
+            log_level="INFO",
+            engine_id="engine-1",
+            supabase_url="https://example.supabase.co",
+            supabase_service_key=Secret.from_value("service-key-value"),
+            price_feed_url="wss://price-feed.example/ws",
+            price_startup_timeout_seconds=float("nan"),
+        )
+
+
+def test_price_settings_reject_invalid_direct_construction_types() -> None:
+    with pytest.raises(ConfigurationError, match="TM_PRICE_STALENESS_SECONDS"):
+        Settings(
+            environment="development",
+            log_level="INFO",
+            engine_id="engine-1",
+            supabase_url="https://example.supabase.co",
+            supabase_service_key=Secret.from_value("service-key-value"),
+            price_feed_url="wss://price-feed.example/ws",
+            price_staleness_seconds="5",  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(ConfigurationError, match="TM_PRICE_STARTUP_TIMEOUT_SECONDS"):
+        Settings(
+            environment="development",
+            log_level="INFO",
+            engine_id="engine-1",
+            supabase_url="https://example.supabase.co",
+            supabase_service_key=Secret.from_value("service-key-value"),
+            price_feed_url="wss://price-feed.example/ws",
+            price_startup_timeout_seconds=False,
+        )
+
+
+def test_price_settings_accept_valid_int_and_normalise_to_float() -> None:
+    settings = Settings(
+        environment="development",
+        log_level="INFO",
+        engine_id="engine-1",
+        supabase_url="https://example.supabase.co",
+        supabase_service_key=Secret.from_value("service-key-value"),
+        price_feed_url="wss://price-feed.example/ws",
+        price_staleness_seconds=10,
+        price_startup_timeout_seconds=20,
+    )
+
+    assert settings.price_staleness_seconds == 10.0
+    assert settings.price_startup_timeout_seconds == 20.0
+    assert isinstance(settings.price_staleness_seconds, float)
+
+
+def test_invalid_price_settings_direct_construction_do_not_echo_value() -> None:
+    with pytest.raises(ConfigurationError) as excinfo:
+        Settings(
+            environment="development",
+            log_level="INFO",
+            engine_id="engine-1",
+            supabase_url="https://example.supabase.co",
+            supabase_service_key=Secret.from_value("service-key-value"),
+            price_feed_url="wss://price-feed.example/ws",
+            price_staleness_seconds="5",  # type: ignore[arg-type]
+        )
+
+    assert "5" not in str(excinfo.value)
+
+
+def test_price_settings_reject_extremely_large_int_at_direct_construction() -> None:
+    with pytest.raises(ConfigurationError, match="TM_PRICE_STALENESS_SECONDS"):
+        Settings(
+            environment="development",
+            log_level="INFO",
+            engine_id="engine-1",
+            supabase_url="https://example.supabase.co",
+            supabase_service_key=Secret.from_value("service-key-value"),
+            price_feed_url="wss://price-feed.example/ws",
+            price_staleness_seconds=10**400,
+        )

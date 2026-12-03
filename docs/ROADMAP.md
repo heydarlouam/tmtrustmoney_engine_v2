@@ -105,7 +105,18 @@ recovery — remains a later phase and is **not** part of Phase 3.
 - [x] Documentation of the contracts and the JSONB numeric rules; worker
       implementation explicitly deferred
 
-## Phase 4 — Price feed and market state — **Planned**
+## Phase 4 — Price feed and market state — **In progress**
+
+Phase 4.2 (foundations) — **Done**:
+
+- [x] WebSocket runtime dependency (`websockets>=14.0,<18.0`)
+- [x] Immutable all-`Decimal` `MarketQuote` domain model (symbol/bid/ask/mid/
+      timestamp/received_at/source) with construction-time validation
+- [x] Price feed configuration: `TM_PRICE_STALENESS_SECONDS` (default 5 s),
+      `TM_PRICE_STARTUP_TIMEOUT_SECONDS` (default 15 s)
+- [x] Unit tests and documentation; no network access
+
+Remaining in Phase 4 (later steps):
 
 - [ ] WebSocket client for the existing Cloudflare Price Feed Worker
 - [ ] Reconnect with bounded backoff and heartbeat detection

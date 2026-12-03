@@ -15,10 +15,14 @@ classifiers = [
   "Programming Language :: Python :: 3.11",
   "Typing :: Typed",
 ]
-# One runtime dependency: the async HTTP transport for the Supabase RPC
-# boundary (see docs/DECISIONS.md, D-016). The price feed client declares its
-# own library in Phase 4.
-dependencies = ["httpx>=0.27,<1.0"]
+# Runtime dependencies: httpx is the async HTTP transport for the Supabase RPC
+# boundary (see docs/DECISIONS.md, D-016); websockets is the WebSocket library
+# for the Cloudflare Price Feed Worker (Phase 4.2). The price feed client itself
+# is implemented in Phase 4.4.
+dependencies = [
+    "httpx>=0.27,<1.0",
+    "websockets>=14.0,<18.0",
+]
 
 [project.optional-dependencies]
 dev = [

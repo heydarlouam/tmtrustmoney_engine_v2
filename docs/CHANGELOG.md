@@ -9,6 +9,30 @@ in `ROADMAP.md`, not here.
 
 ## [Unreleased]
 
+### Phase 4.2 — Market data foundations
+
+Foundations for consuming the existing Cloudflare Price Feed Worker. No
+WebSocket client, market state, lifecycle wiring or health changes were made in
+this phase; the worker was not modified.
+
+#### Added
+
+- `websockets>=14.0,<18.0` runtime dependency (Python 3.11-compatible asyncio
+  WebSocket library; the client itself lands later in Phase 4).
+- `domain/models.py:MarketQuote`: frozen, immutable, all-`Decimal` market quote
+  value object (`symbol`, `bid`, `ask`, `mid`, `timestamp`, `received_at`,
+  `source`) with construction-time validation — floats/bools/ints rejected,
+  non-finite and zero/negative prices rejected, `ask >= bid`, symbols limited to
+  the worker's seven supported symbols, naive datetimes rejected, timestamps
+  normalised to UTC, source non-empty; no rounding or quantisation. New
+  `DomainValidationError(ValueError)` for invalid constructions.
+- Configuration `TM_PRICE_STALENESS_SECONDS` (default `5.0`; positive finite;
+  bool/NaN/infinity/zero/negative rejected) and
+  `TM_PRICE_STARTUP_TIMEOUT_SECONDS` (default `15.0`; same validation), applied
+  both from the environment and at direct construction. Existing variable
+  meaning and validation unchanged.
+- Unit tests for the quote model and the new settings (no network access).
+
 ### Phase 3 — Supabase event processing RPC contracts
 
 Adds the typed RPC contracts for the three durable event queues (order,
