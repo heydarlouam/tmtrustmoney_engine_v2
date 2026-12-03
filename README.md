@@ -8,7 +8,8 @@ fabricated fills, no "close enough" float math. This repository holds the Python
 engine only.
 
 > **Status: Supabase integration (Phase 2) + event-processing RPC contracts
-> (Phase 3) + market data (Phase 4.2–4.5).** The foundation exists and
+> (Phase 3) + market data (Phase 4.2–4.5) + account state (Phase 5.2).**
+> The foundation exists and
 > is tested (configuration, logging, six-state health, lifecycle, entry point),
 > as does the Supabase boundary: confirmed RPC contracts, a typed client with
 > classified errors, bounded timeouts and idempotent retries, service-role
@@ -35,8 +36,15 @@ engine only.
 > margin/commission and used_margin/pending_margin, other snapshot signs
 > unrestricted, unrestricted PnL, positive optional prices, instrument
 > kind/contract_size/enabled and price precision 0–10), all immutable with
-> `Decimal`-only, finite, nullable-aware validation. All trading, order,
-> financial and liquidation logic remain
+> `Decimal`-only, finite, nullable-aware validation. Phase 5.2 added the
+> synchronous in-memory `AccountState`: a multi-account store of account
+> records and orders (`account_ids`/`accounts`/`account`/`snapshot`/`orders`/
+> `order`/`upsert_account`/`upsert_order`/`remove_order`/`replace_account_state`),
+> with `account_id`-based ownership, last-call-wins order upsert (no assumed
+> version monotonicity), verbatim status storage (no invented transitions),
+> atomic authoritative replacement, and read-only tuple/immutable views — a
+> disposable cache of Supabase truth, not wired into the lifecycle yet. All
+> trading, order, financial and liquidation logic remain
 > pending.
 > See [docs/ROADMAP.md](docs/ROADMAP.md) for the current state.
 
@@ -84,7 +92,7 @@ tmtrustmoney_engine_v2/
 │   ├── config/secrets.py       # redacting secret value type
 │   ├── domain/models.py        # domain entities (quotes, accounts, orders, instruments)
 │   ├── marketdata/price_feed_client.py  # price feed client (Phase 4.4)
-│   ├── state/                  # market state implemented; account state planned
+│   ├── state/                  # market state and account state implemented
 │   ├── orders/processor.py     # order processing (planned)
 │   ├── financial/processor.py  # financial event processing (planned)
 │   ├── liquidation/processor.py# liquidation processing (planned)

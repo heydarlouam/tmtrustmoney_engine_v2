@@ -567,6 +567,51 @@ engine rules.
 implemented where it belongs (order validation, financial processing), not
 smuggled into the validated models.
 
+## D-027 — In-memory account state (Phase 5.2)
+
+**Decision:** `AccountState` (in `state/account_state.py`) is a synchronous,
+in-memory cache of trading accounts and their orders. Supabase remains the
+eventual source of truth; this state is derived and disposable, is never
+authoritative, and must be reconcilable with Supabase.
+
+- Multiple accounts and multiple orders per account are supported. Order
+  ownership is checked by `account_id`: an order can only be added when its
+  `account_id` references a stored account, and an order id may exist under at
+  most one account (adding the same order id under another account is
+  rejected). No `user_id` equality rule between account and order is invented:
+  that constraint is not confirmed.
+- `upsert_order` uses explicit last-call-wins replacement for the same order id
+  and account: the incoming immutable `Order` replaces the stored one wholesale.
+  Version monotonicity is NOT assumed (`Order.version > 0` is confirmed, but no
+  increasing-version contract is), so no stale-update rejection is applied and
+  the supplied `version` is preserved. Stronger stale-update protection is
+  deferred until the actual data-source update contract is confirmed.
+- The supplied `OrderStatus` is stored verbatim; no transition rules are
+  invented and rejected/cancelled/closed orders are never pruned automatically —
+  removal is always explicit through `remove_order` (which is idempotent and
+  never removes an order belonging to a different account).
+- `replace_account_state` is atomic: it validates the entire incoming collection
+  (`account` type, every item an `Order`, every `order.account_id == account.account_id`,
+  no duplicate order ids, no order id owned by a different account) before
+  changing anything, and replaces the account record and its complete order
+  collection wholesale. No version comparison is applied during replacement.
+- Internal collections are never exposed: read APIs return tuples or immutable
+  domain objects; unknown account ids yield empty tuples or `None`.
+- No account-read RPC or Supabase reader is implemented in Phase 5.2: there is
+  no confirmed engine account-read RPC, so `AccountState` depends only on the
+  domain layer and is not wired into the lifecycle (it is built by
+  `build_account_state()` in `app/composition.py` for future consumers).
+
+**Why:** order and financial processing need in-memory account context to avoid
+a round trip to Supabase per decision, but no account-read contract is
+confirmed yet. Keeping the state minimal, deterministic and truthful to the
+confirmed domain models avoids inventing source contracts, status machines or
+version-resolution algorithms.
+
+**Constraint:** the state remains a cache; authoritative account data must come
+from a confirmed Supabase contract before any processor treats this state as
+truth for decisions that must not replay.
+
 ## Open questions
 
 ### Q-001 — Dependency pinning strategy

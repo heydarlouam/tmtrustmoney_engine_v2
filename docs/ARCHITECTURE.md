@@ -3,10 +3,11 @@
 This document describes the components of TrustMoney Engine V2, their
 responsibilities, their boundaries and how they communicate. It reflects the
 **current** state of the repository: the foundation (configuration, logging,
-health, lifecycle), the Supabase integration boundary, and the market data
-stack (quote model and price settings, Phase 4.2, the in-memory market state,
-Phase 4.3, and the WebSocket price-feed client, Phase 4.4) are implemented;
-the trading components are described as intended design and marked as planned.
+health, lifecycle), the Supabase integration boundary, the market data stack
+(quote model and price settings, Phase 4.2, the in-memory market state, Phase
+4.3, and the WebSocket price-feed client, Phase 4.4), and the in-memory
+account state (Phase 5.2) are implemented; the trading components are
+described as intended design and marked as planned.
 
 ## System context
 
@@ -255,12 +256,37 @@ caller-supplied UTC `now`:
   inspected, but only `fresh_quote` / `fresh_snapshot` / `ready` promise usable
   data — stale quotes are never returned by those APIs.
 
+`AccountState` (implemented, Phase 5.2) is a synchronous, in-memory store of
+trading accounts and their orders (see `DECISIONS.md`, D-027):
+
+- it holds multiple accounts (each an immutable `Account` record with its
+  confirmed `AccountSnapshot`) plus multiple orders per account; order
+  ownership is checked by `account_id` and an order id may exist under at most
+  one account; no `user_id` equality rule between account and order is
+  invented (not confirmed);
+- `upsert_account` replaces an account record without touching its orders;
+  `upsert_order` is last-call-wins for the same order id and account and
+  preserves the supplied `Order.version` (monotonicity is not assumed, so no
+  stale-update rejection is applied — stronger protection is deferred until
+  the data-source update contract is confirmed); `OrderStatus` values are
+  stored verbatim with no invented transition rules and no automatic pruning —
+  removal is explicit through idempotent `remove_order`;
+- `replace_account_state` atomically replaces an account record and its
+  complete order collection: the entire incoming collection is validated
+  (types, ownership, duplicate order ids, no order id owned by another
+  account) before any state changes, so a failure leaves previous state
+  unchanged;
+- internal collections are never exposed — read APIs return tuples or
+  immutable domain objects, and unknown account ids yield empty tuples or
+  `None`.
+
 Rules: derived and disposable — rebuildable from Supabase and the feed; never
 authoritative; each slice is mutated only by its owning component (the market
 data client publishes accepted quotes into `MarketState`).
 
-Current state: market state implemented (Phase 4.3); account state planned
-(Phase 5).
+Current state: market state implemented (Phase 4.3); account state implemented
+(Phase 5.2), built by `build_account_state()` in `app/composition.py` as a
+non-lifecycle container (not wired into the `Application`, no consumers yet).
 
 ### Order processing (`orders/`)
 

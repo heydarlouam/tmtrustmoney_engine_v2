@@ -9,6 +9,59 @@ in `ROADMAP.md`, not here.
 
 ## [Unreleased]
 
+### Phase 5.2 — Account state foundation
+
+Implements the synchronous, in-memory `AccountState` component: a multi-account
+store of account records (immutable `Account` / `AccountSnapshot`) and orders,
+following the existing `MarketState` conventions and the confirmed domain
+models. State container only — no financial processing, order execution,
+Supabase reader, event queue or lifecycle wiring. No dependencies added; no
+network access in code or tests.
+
+#### Added
+
+- `state/account_state.py` — `AccountState` with a minimal public API
+  (`account_ids`, `accounts`, `account`, `snapshot`, `orders`, `order`,
+  `upsert_account`, `upsert_order`, `remove_order`, `replace_account_state`).
+  Internal private dictionaries; read views return tuples or immutable domain
+  objects; deterministic insertion order.
+- `tests/unit/test_account_state.py` — 29 unit tests covering empty state,
+  account add/retrieve/replace, single and multiple orders, multiple accounts,
+  last-call-wins upsert, cross-account order-id rejection, unknown-account
+  rejection, idempotent removal (never another account's order), atomic
+  authoritative replacement (invalid item, duplicate ids, foreign-account
+  ids), verbatim status storage without transitions/pruning, tuple/detached
+  views, invalid runtime types, and no version-monotonicity enforcement. All
+  fixtures are deterministic (fixed UUIDs, no clocks, no network).
+- `app/composition.py` — `build_account_state()` builds the single in-memory
+  account state. It is intentionally not wired into the `Application` (it is
+  a non-lifecycle container with no consumers yet), so lifecycle/health
+  behaviour is unchanged.
+
+#### Changed
+
+- `docs/ARCHITECTURE.md` — the `state/` section now documents `AccountState`
+  (ownership, last-call-wins, atomic replacement, read-only views, D-027);
+  the repository-state intro includes account state.
+- `docs/DECISIONS.md` — new decision D-027 (in-memory account state: cache of
+  Supabase truth, `account_id` ownership only, last-call-wins upsert, no
+  version monotonicity assumed, statuses stored verbatim, atomic replacement,
+  no internal-collection exposure, no account-read RPC implemented).
+- `docs/ROADMAP.md` — Phase 5.2 marked **Done**; later Phase 5 items remain
+  planned.
+
+#### Notes
+
+- Supabase is the eventual source of truth; `AccountState` is a disposable,
+  non-authoritative cache with no Supabase reader/RPC in this phase (D-027).
+- Order `version` monotonicity is not assumed and no status transitions or
+  pruning are applied: stronger stale-update protection is deferred until the
+  data-source update contract is confirmed.
+- No excluded scope was touched: no PnL/margin/liquidation calculations, no
+  market-price order validation, no execution, no TP/SL processing, no event
+  queue, no Supabase schema/RPC changes, no Cloudflare/Flutter changes, no new
+  dependencies.
+
 ### Phase 5.1 — Supabase schema alignment correction
 
 Aligns the Phase 5.1 domain models with the actual Supabase table definitions

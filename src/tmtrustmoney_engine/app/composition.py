@@ -5,7 +5,9 @@ hands them to :class:`~tmtrustmoney_engine.app.lifecycle.Application`. It wires
 the Supabase client (Phase 2) and the price feed component (Phase 4.5): one
 ``MarketState`` shared by the price feed client and its component, one
 ``PriceFeedClient``, and one ``PriceFeedComponent`` reporting the required
-``price_feed`` health check.
+``price_feed`` health check. It also builds the single in-memory
+``AccountState`` (Phase 5.2); that container is not a lifecycle component, so
+it is not wired into the ``Application`` and has no consumers yet.
 
 Adding a component means adding it here (and to the health monitor's required
 checks when its readiness must gate the engine), not in ``__main__``.
@@ -25,6 +27,7 @@ from tmtrustmoney_engine.integrations.supabase.rpc import (
     SupabaseClient,
 )
 from tmtrustmoney_engine.marketdata.price_feed_client import PriceFeedClient
+from tmtrustmoney_engine.state.account_state import AccountState
 from tmtrustmoney_engine.state.market_state import MarketState
 
 
@@ -47,6 +50,18 @@ def build_supabase_client(
 def build_market_state(settings: Settings) -> MarketState:
     """Create the single in-memory market state from validated settings."""
     return MarketState(staleness_seconds=settings.price_staleness_seconds)
+
+
+def build_account_state() -> AccountState:
+    """Create the single in-memory account state.
+
+    ``AccountState`` is a synchronous container, not a lifecycle component: it
+    has no ``start``/``stop`` and is intentionally not wired into the
+    ``Application`` (which holds only lifecycle components) and has no
+    consumers yet. Building it here gives order/financial/liquidation
+    processing a single construction point (Phase 5.2; D-027).
+    """
+    return AccountState()
 
 
 def build_price_feed_client(settings: Settings, state: MarketState) -> PriceFeedClient:

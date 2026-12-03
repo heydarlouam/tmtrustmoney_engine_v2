@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime
 from decimal import Decimal
+from uuid import UUID
 
 import httpx
 import pytest
 
 from tmtrustmoney_engine.app.composition import (
+    build_account_state,
     build_application,
     build_health_monitor,
     build_price_feed_component,
@@ -21,7 +23,10 @@ from tmtrustmoney_engine.domain.models import SUPPORTED_SYMBOLS, MarketQuote
 from tmtrustmoney_engine.health.monitor import EngineState
 from tmtrustmoney_engine.integrations.supabase.rpc import SUPABASE_HEALTH_CHECK, SupabaseClient
 from tmtrustmoney_engine.marketdata import price_feed_client as pf
+from tmtrustmoney_engine.state.account_state import AccountState
 from tmtrustmoney_engine.state.market_state import MarketState
+
+ACCOUNT_ID_A = UUID("11111111-1111-4111-8111-111111111111")
 
 
 def _settings() -> Settings:
@@ -70,6 +75,13 @@ def _seed_all_fresh(state: object) -> None:
 def _mark_feed_connected(feed: PriceFeedComponent) -> None:
     feed.client._connected = True
     feed.client._handshaken = True
+
+
+def test_build_account_state_returns_a_fresh_empty_state() -> None:
+    state = build_account_state()
+    assert isinstance(state, AccountState)
+    assert state.account_ids() == ()
+    assert state.orders(ACCOUNT_ID_A) == ()
 
 
 def test_health_monitor_requires_the_supabase_and_price_feed_checks() -> None:

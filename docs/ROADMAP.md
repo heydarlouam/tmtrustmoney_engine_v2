@@ -211,10 +211,45 @@ Phase 5.1 (domain entities) — **Done**:
 - [x] Documentation updates (ARCHITECTURE, DECISIONS D-025 / D-026 / Q-008 /
       Q-009, CHANGELOG, README)
 
+Phase 5.2 (account state foundation) — **Done**:
+
+- [x] Synchronous in-memory `AccountState` in `state/account_state.py`:
+      multiple accounts (immutable `Account` / `AccountSnapshot`) with
+      multiple orders per account, using private internal dictionaries (no
+      mutable collections exposed; not a frozen dataclass containing mutable
+      dicts)
+- [x] Ownership checked by `account_id` only: orders require a stored account,
+      an order id may exist under at most one account, and no unconfirmed
+      `user_id` equality rule is invented (D-027)
+- [x] `upsert_order` last-call-wins replacement for the same order id and
+      account, preserving the supplied `Order.version`; no monotonic version
+      assumption and no stale-update rejection / conflict-resolution algorithm
+      (stronger protection deferred until the data-source contract is
+      confirmed)
+- [x] `OrderStatus` stored verbatim with no invented transitions and no
+      automatic pruning; removal is explicit through idempotent `remove_order`
+      that never removes another account's order
+- [x] `replace_account_state` validates the entire incoming collection before
+      changing anything (types, ownership, duplicate order ids, no order id
+      owned by another account) and atomically replaces the account record and
+      its complete order collection; no version comparison
+- [x] Read-only views return tuples or immutable domain objects; unknown
+      account ids yield empty tuples or `None`; deterministic insertion order
+- [x] No Supabase reader/RPC, no contracts/schema/SQL changes, no speculative
+      source ports; `AccountState` depends only on the domain layer
+- [x] `build_account_state()` in `app/composition.py` builds the single state;
+      it is intentionally not wired into the lifecycle (non-lifecycle
+      container, no consumers yet); `MarketState` / price-feed behaviour
+      unchanged
+- [x] Unit tests (`tests/unit/test_account_state.py`) with deterministic
+      fixtures; no network, Supabase, real clocks or random IDs
+- [x] Documentation updates (ARCHITECTURE, DECISIONS D-027, CHANGELOG,
+      README)
+
 Still planned in Phase 5:
 
 - [ ] Account state loaded from Supabase and reconciled
-- [ ] Order validation rules and rejection reasons (Phase 5.2)
+- [ ] Order validation rules and rejection reasons
 - [ ] Execution results handed to financial event processing
 - [ ] Order event processing wired into the lifecycle
 - [ ] Position model once the architecture establishes one (Q-008)
