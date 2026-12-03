@@ -448,7 +448,7 @@ def _pending_snapshot() -> AccountSnapshot:
         used_margin=Decimal("2000.00"),
         free_margin=Decimal("7500.25"),
         pending_margin=Decimal("0.00"),
-        margin_level=Decimal("80.50"),
+        margin_level=Decimal("475.0125"),
     )
 
 
@@ -487,7 +487,7 @@ def test_complete_pending_order_request_maps_every_confirmed_argument() -> None:
             "used_margin": Decimal("2000.00"),
             "free_margin": Decimal("7500.25"),
             "pending_margin": Decimal("0.00"),
-            "margin_level": Decimal("80.50"),
+            "margin_level": Decimal("475.0125"),
         },
     }
 

@@ -10,7 +10,7 @@ engine only.
 > **Status: Supabase integration (Phase 2) + event-processing RPC contracts
 > (Phase 3) + market data (Phase 4.2–4.5) + account state (Phase 5.2) + order
 > validation (Phase 5.3) + typed order-event parsing & execution calculations
-> (Phase 5.4A).**
+> (Phase 5.4A) + read-only state loading (Phase 5.5).**
 > The foundation exists and
 > is tested (configuration, logging, six-state health, lifecycle, entry point),
 > as does the Supabase boundary: confirmed RPC contracts, a typed client with
@@ -60,7 +60,13 @@ engine only.
 > the four pending trigger conditions with inclusive Bid/Ask boundaries (buy
 > limit/stop against ask, sell limit/stop against bid), Bid/Ask
 > execution-price mapping, equity/margin-level formulas, and pending-margin
-> transfers on fill/reject). Workers, queue polling/lifecycle, recovery,
+> transfers on fill/reject). Phase 5.5 added the read-only Supabase state-loading
+> foundation: typed PostgREST reads of the confirmed tables with explicit
+> projections and bounded pagination, strict row-to-domain parsers, an
+> immutable `StateSnapshot` bundle, and validated whole-state replacement via
+> `AccountState.replace_snapshot()`, all exercised end-to-end against mocked
+> transports — still not wired into the lifecycle (reconciliation remains
+> planned). Workers, queue polling/lifecycle, recovery,
 > liquidation, application composition, financial RPC processing and all
 > remaining runtime wiring are still pending.
 > See [docs/ROADMAP.md](docs/ROADMAP.md) for the current state.
@@ -213,8 +219,8 @@ changes, no new tables, no migrations, no arbitrary SQL.
   `float` is rejected. The 12 engine event-processing contracts
   (claim/complete/fail/renew for order, financial and liquidation events) are
   typed and client-validated against the documented SQL bounds (worker id,
-  batch size 1–50, lease 10–300 s, financial retry delay 1–3600 s,
-  order/liquidation retry delay non-negative).
+  batch size 1–50, lease 10–300 s, retry delay 1–3600 s with default 30 for
+  order, financial and liquidation events — verified against the live SQL).
 - **Two authentication contexts.** User-facing request RPCs (order, cancel,
   close, withdrawal, deposit, admin decisions) require an authenticated user's
   JWT and are called by Flutter directly. The engine calls only service-role

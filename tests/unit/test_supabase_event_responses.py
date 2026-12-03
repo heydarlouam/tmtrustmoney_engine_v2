@@ -91,7 +91,7 @@ def _snapshot() -> AccountSnapshot:
         used_margin=Decimal("2000.00"),
         free_margin=Decimal("7500.25"),
         pending_margin=Decimal("0.00"),
-        margin_level=Decimal("80.50"),
+        margin_level=Decimal("475.0125"),
     )
 
 
@@ -262,7 +262,7 @@ def test_complete_financial_event_round_trip_serialises_jsonb_numbers() -> None:
     assert result.request_id is None
     body = recorder.bodies[0]
     assert '"p_account_snapshot":{"balance":10000.00,"equity":9500.25' in body
-    assert '"margin_level":80.50' in body
+    assert '"margin_level":475.0125' in body
     assert '"p_result":{"fee":1.50}' in body
     assert '"1.50"' not in body
     assert parse_completion(result).row == {"id": "ev"}

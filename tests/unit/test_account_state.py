@@ -18,6 +18,7 @@ from tmtrustmoney_engine.domain.models import (
     OrderType,
 )
 from tmtrustmoney_engine.state.account_state import AccountState
+from tmtrustmoney_engine.state.snapshot import StateSnapshot
 
 ACCOUNT_ID_A = UUID("11111111-1111-4111-8111-111111111111")
 ACCOUNT_ID_B = UUID("22222222-2222-4222-8222-222222222222")
@@ -453,3 +454,79 @@ def test_no_monotonic_version_enforcement_is_applied() -> None:
     stored = state.order(ACCOUNT_ID_A, ORDER_ID_1)
     assert stored is not None
     assert stored.version == 1
+
+
+def test_replace_snapshot_groups_orders_by_account_preserving_all() -> None:
+    state = AccountState()
+    account_a = _account(account_id=ACCOUNT_ID_A)
+    account_b = _account(account_id=ACCOUNT_ID_B)
+    order_a1 = _order(account_id=ACCOUNT_ID_A, order_id=ORDER_ID_1)
+    order_a2 = _order(account_id=ACCOUNT_ID_A, order_id=ORDER_ID_2)
+    order_b1 = _order(account_id=ACCOUNT_ID_B, order_id=ORDER_ID_3)
+    snapshot = StateSnapshot(
+        instruments=(),
+        accounts=(account_a, account_b),
+        orders=(order_a1, order_a2, order_b1),
+    )
+
+    state.replace_snapshot(snapshot)
+
+    assert state.accounts() == (account_a, account_b)
+    assert state.orders(ACCOUNT_ID_A) == (order_a1, order_a2)
+    assert state.orders(ACCOUNT_ID_B) == (order_b1,)
+    assert state.order(ACCOUNT_ID_A, ORDER_ID_1) is order_a1
+    assert state.order(ACCOUNT_ID_A, ORDER_ID_2) is order_a2
+    assert state.order(ACCOUNT_ID_B, ORDER_ID_3) is order_b1
+    total_orders = sum(len(state.orders(account.account_id)) for account in state.accounts())
+    assert total_orders == 3
+
+
+def test_replace_snapshot_preserves_insertion_order_per_account() -> None:
+    state = AccountState()
+    account = _account()
+    first = _order(order_id=ORDER_ID_1)
+    second = _order(order_id=ORDER_ID_2)
+    third = _order(order_id=ORDER_ID_3)
+    state.replace_snapshot(
+        StateSnapshot(instruments=(), accounts=(account,), orders=(first, second, third))
+    )
+    assert state.orders(ACCOUNT_ID_A) == (first, second, third)
+
+
+def test_replace_snapshot_with_empty_orders_clears_orders() -> None:
+    state = AccountState()
+    account = _account()
+    state.upsert_account(account)
+    state.upsert_order(_order())
+    state.replace_snapshot(StateSnapshot(instruments=(), accounts=(account,), orders=()))
+    assert state.orders(ACCOUNT_ID_A) == ()
+    assert state.order(ACCOUNT_ID_A, ORDER_ID_1) is None
+
+
+def test_replace_snapshot_removes_records_absent_from_the_new_snapshot() -> None:
+    state = AccountState()
+    state.upsert_account(_account())  # ACCOUNT_ID_A
+    state.upsert_order(_order(order_id=ORDER_ID_1))
+    state.upsert_account(_account(account_id=ACCOUNT_ID_B))
+    state.upsert_order(_order(account_id=ACCOUNT_ID_B, order_id=ORDER_ID_3))
+
+    new_account_b = _account(account_id=ACCOUNT_ID_B)
+    new_order_b = _order(account_id=ACCOUNT_ID_B, order_id=ORDER_ID_3)
+    state.replace_snapshot(
+        StateSnapshot(instruments=(), accounts=(new_account_b,), orders=(new_order_b,))
+    )
+
+    assert state.account_ids() == (ACCOUNT_ID_B,)
+    assert state.account(ACCOUNT_ID_A) is None
+    assert state.orders(ACCOUNT_ID_B) == (new_order_b,)
+    assert state.order(ACCOUNT_ID_A, ORDER_ID_1) is None
+
+
+def test_replace_snapshot_failure_leaves_state_untouched() -> None:
+    state = AccountState()
+    state.upsert_account(_account())
+    state.upsert_order(_order())
+    with pytest.raises(TypeError):
+        state.replace_snapshot("not-a-snapshot")  # type: ignore[arg-type]
+    assert state.accounts() == (_account(),)
+    assert state.orders(ACCOUNT_ID_A) == (_order(),)

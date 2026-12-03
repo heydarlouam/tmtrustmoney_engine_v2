@@ -16,11 +16,11 @@ import pytest
 
 from tmtrustmoney_engine.integrations.supabase.contracts import (
     MAX_BATCH_SIZE,
-    MAX_FINANCIAL_RETRY_DELAY_SECONDS,
     MAX_LEASE_SECONDS,
+    MAX_RETRY_DELAY_SECONDS,
     MIN_BATCH_SIZE,
-    MIN_FINANCIAL_RETRY_DELAY_SECONDS,
     MIN_LEASE_SECONDS,
+    MIN_RETRY_DELAY_SECONDS,
     AccountSnapshot,
     ClaimFinancialEventsRequest,
     ClaimLiquidationEventsRequest,
@@ -50,7 +50,7 @@ EVENT_ID = UUID("11111111-1111-4111-8111-111111111111")
 WORKER_ID = "engine-1"
 
 
-def _snapshot(margin_level: Decimal | None = Decimal("80.50")) -> AccountSnapshot:
+def _snapshot(margin_level: Decimal | None = Decimal("475.0125")) -> AccountSnapshot:
     return AccountSnapshot(
         balance=Decimal("10000.00"),
         equity=Decimal("9500.25"),
@@ -136,7 +136,7 @@ def test_complete_order_event_maps_every_documented_argument() -> None:
         "used_margin": Decimal("2000.00"),
         "free_margin": Decimal("7500.25"),
         "pending_margin": Decimal("0.00"),
-        "margin_level": Decimal("80.50"),
+        "margin_level": Decimal("475.0125"),
     }
     assert request.rpc is RpcName.COMPLETE_ORDER_EVENT
 
@@ -318,7 +318,7 @@ def test_fail_order_and_liquidation_retry_delay_negative_is_rejected(delay: int)
 
 
 @pytest.mark.parametrize("delay", [True, False, "30", 30.0, None])
-def test_fail_order_and_liquidation_retry_delay_must_be_a_non_negative_int(
+def test_fail_order_and_liquidation_retry_delay_must_be_an_int_not_a_bool_str_float_or_none(
     delay: object,
 ) -> None:
     for request_type in (FailOrderEventRequest, FailLiquidationEventRequest):
@@ -341,46 +341,52 @@ def test_retry_delay_defaults_to_30_for_all_fail_requests() -> None:
         assert request.arguments()["p_retry_delay_seconds"] == 30
 
 
-def test_fail_order_and_liquidation_retry_delay_accepts_zero() -> None:
-    # The order/liquidation SQL contracts confirm only a non-negative lower bound,
-    # so zero stays valid there (unlike financial, which is 1-3600).
-    for request_type in (FailOrderEventRequest, FailLiquidationEventRequest):
+def test_fail_requests_accept_retry_delay_at_the_sql_bounds() -> None:
+    # Verified against the live SQL: all three fail RPCs accept [1, 3600].
+    for request_type, delay in (
+        (FailOrderEventRequest, MIN_RETRY_DELAY_SECONDS),
+        (FailOrderEventRequest, MAX_RETRY_DELAY_SECONDS),
+        (FailFinancialEventRequest, MIN_RETRY_DELAY_SECONDS),
+        (FailFinancialEventRequest, MAX_RETRY_DELAY_SECONDS),
+        (FailLiquidationEventRequest, MIN_RETRY_DELAY_SECONDS),
+        (FailLiquidationEventRequest, MAX_RETRY_DELAY_SECONDS),
+    ):
         request = request_type(
-            event_id=EVENT_ID, worker_id=WORKER_ID, error="e", retry_delay_seconds=0
-        )
-        assert request.arguments()["p_retry_delay_seconds"] == 0
-
-
-@pytest.mark.parametrize(
-    "delay",
-    [MIN_FINANCIAL_RETRY_DELAY_SECONDS, MAX_FINANCIAL_RETRY_DELAY_SECONDS],
-)
-def test_financial_retry_delay_at_the_sql_bounds_is_accepted(delay: int) -> None:
-    request = FailFinancialEventRequest(
-        event_id=EVENT_ID, worker_id=WORKER_ID, error="e", retry_delay_seconds=delay
-    )
-    assert request.arguments()["p_retry_delay_seconds"] == delay
-
-
-@pytest.mark.parametrize("delay", [0, -1, 3601])
-def test_financial_retry_delay_outside_the_sql_bounds_is_rejected(delay: int) -> None:
-    with pytest.raises(ValueError, match="retry_delay_seconds"):
-        FailFinancialEventRequest(
             event_id=EVENT_ID, worker_id=WORKER_ID, error="e", retry_delay_seconds=delay
         )
+        assert request.arguments()["p_retry_delay_seconds"] == delay
 
 
-@pytest.mark.parametrize("delay", [True, False, "30", 30.0, None])
-def test_financial_retry_delay_must_be_an_int_not_a_bool_str_float_or_none(
-    delay: object,
-) -> None:
-    with pytest.raises(ValueError, match="retry_delay_seconds"):
-        FailFinancialEventRequest(
-            event_id=EVENT_ID,
-            worker_id=WORKER_ID,
-            error="e",
-            retry_delay_seconds=cast(int, delay),
-        )
+def test_fail_requests_reject_retry_delay_outside_the_sql_bounds() -> None:
+    for request_type in (
+        FailOrderEventRequest,
+        FailFinancialEventRequest,
+        FailLiquidationEventRequest,
+    ):
+        for delay in (0, -1, 3601):
+            with pytest.raises(ValueError, match="retry_delay_seconds"):
+                request_type(
+                    event_id=EVENT_ID,
+                    worker_id=WORKER_ID,
+                    error="e",
+                    retry_delay_seconds=delay,
+                )
+
+
+def test_fail_requests_retry_delay_must_be_an_integer() -> None:
+    for request_type in (
+        FailOrderEventRequest,
+        FailFinancialEventRequest,
+        FailLiquidationEventRequest,
+    ):
+        for delay in (True, False, "30", 30.0, None):
+            with pytest.raises(ValueError, match="retry_delay_seconds"):
+                request_type(
+                    event_id=EVENT_ID,
+                    worker_id=WORKER_ID,
+                    error="e",
+                    retry_delay_seconds=cast(int, delay),
+                )
 
 
 @pytest.mark.parametrize("event_id", ["not-a-uuid", 1, None, True])
@@ -413,7 +419,7 @@ def test_snapshot_decimals_encode_as_unquoted_json_numbers() -> None:
     assert '"p_account_snapshot":{"balance":10000.00' in body
     assert '"equity":9500.25' in body
     assert '"floating_pnl":-499.75' in body
-    assert '"margin_level":80.50' in body
+    assert '"margin_level":475.0125' in body
     assert '"10000.00"' not in body  # a quoted string would change the stored type
     assert '"9500.25"' not in body
 

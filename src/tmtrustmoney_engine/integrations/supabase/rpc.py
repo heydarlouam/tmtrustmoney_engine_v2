@@ -62,9 +62,12 @@ import httpx
 from tmtrustmoney_engine.config.secrets import Secret
 from tmtrustmoney_engine.health.monitor import HealthMonitor
 from tmtrustmoney_engine.integrations.supabase.contracts import (
+    TABLE_PROJECTIONS,
+    ReadableTable,
     RpcAuthContext,
     RpcName,
     RpcRequest,
+    TableProjection,
     contract_for,
     durable_request_id,
     request_identifier,
@@ -96,6 +99,15 @@ DEFAULT_BACKOFF_SECONDS: Final[float] = 0.2
 MAX_ERROR_BODY_BYTES: Final[int] = 8 * 1024
 #: Upper bound applied to a server-provided ``Retry-After`` hint.
 MAX_RETRY_AFTER_SECONDS: Final[float] = 30.0
+
+#: Default page size for a typed table read (rows per ``Range`` request).
+READ_DEFAULT_PAGE_SIZE: Final[int] = 500
+#: A single read request never asks for more rows than this.
+READ_MAX_PAGE_SIZE: Final[int] = 1000
+#: Absolute bound on the total rows one table read may accumulate. A read that
+#: would exceed it is aborted as a protocol failure instead of unboundedly
+#: buffering the table.
+READ_ABSOLUTE_MAX_ROWS: Final[int] = 10_000
 
 _REST_PREFIX: Final[str] = "/rest/v1"
 _HEALTH_OPERATION: Final[str] = "health_check"
@@ -177,6 +189,26 @@ class RpcResult:
             attempts=self.attempts,
             possibly_committed=True,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class ReadResult:
+    """A successful typed table read, kept close to the database's own shape.
+
+    ``rows`` are raw, decoded PostgREST rows (known column keys only, per the
+    contract projection); they are *not* domain objects. The typed conversion
+    into :class:`Instrument` / :class:`Account` / :class:`Order` lives in
+    :mod:`~tmtrustmoney_engine.integrations.supabase.reads`, one layer up.
+
+    ``total_known`` is the total row count reported via the ``Content-Range``
+    header when the server provided one, otherwise ``None``.
+    """
+
+    table: ReadableTable
+    rows: tuple[Mapping[str, JsonValue], ...]
+    attempts: int
+    pages: int
+    total_known: int | None = None
 
 
 class SupabaseClient:
@@ -365,6 +397,202 @@ class SupabaseClient:
                 },
             )
             await self._sleep(self._retry_delay(error, attempt))
+
+    async def read_table(
+        self,
+        table: ReadableTable,
+        *,
+        page_size: int = READ_DEFAULT_PAGE_SIZE,
+        max_rows: int = READ_ABSOLUTE_MAX_ROWS,
+    ) -> ReadResult:
+        """Read one confirmed table through PostgREST, paged and bounded.
+
+        The read is service-role and read-only: it issues ``GET`` requests to
+        ``{url}/rest/v1/{table}?select=...&order=...`` with a ``Range`` header,
+        so it never mutates and can never have committed anything. Every failure
+        is therefore reported with ``possibly_committed=False``, and a malformed
+        success body is a non-retryable :class:`SupabaseProtocolError` (never
+        replayed — reads carry no durable request id).
+
+        Pagination is bounded and deterministic:
+
+        - each request asks for at most ``page_size`` rows (never more than
+          :data:`READ_MAX_PAGE_SIZE`);
+        - the read stops when a page returns fewer rows than requested, or when
+          the ``Content-Range`` total (when provided) has been reached;
+        - the accumulated rows may never exceed ``max_rows``; a table that
+          would require more is aborted as a protocol failure rather than
+          buffered unboundedly;
+        - a page that returns more rows than requested is a protocol failure
+          (the server ignored the ``Range`` bound).
+
+        Reads are single-attempt: unlike retry-safe RPC mutations there is no
+        durable id to replay against, so a transient failure aborts the whole
+        read and the caller re-issues it (idempotent by nature).
+
+        Args:
+            table: The confirmed table to read.
+            page_size: Rows per ``Range`` request.
+            max_rows: Absolute bound on total rows accumulated.
+
+        Raises:
+            RuntimeError: if the client has not been started.
+            SupabaseError: the classified failure of the read; always with
+                ``possibly_committed=False``.
+        """
+        projection = TABLE_PROJECTIONS[table]
+        page_size = _validated_page_size(page_size)
+        max_rows = _validated_max_rows(max_rows, page_size)
+
+        http = self._require_started()
+        url = httpx.URL(f"{self._rest_base}/{projection.table.value}").copy_with(
+            params={"select": projection.select, "order": projection.order}
+        )
+
+        rows: list[Mapping[str, JsonValue]] = []
+        pages = 0
+        total: int | None = None
+        while True:
+            pages += 1
+            start = len(rows)
+            end = start + page_size - 1
+            logger.debug(
+                "supabase read page",
+                extra={
+                    "table": projection.table.value,
+                    "page": pages,
+                    "range": f"{start}-{end}",
+                },
+            )
+            error: SupabaseError
+            try:
+                response = await http.get(
+                    url, headers={"Range": f"{start}-{end}", "Range-Unit": "items"}
+                )
+            except httpx.DecodingError as exc:
+                # A read commits nothing, so an unreadable body is unambiguous.
+                error = SupabaseProtocolError(
+                    projection.table.value,
+                    f"response body could not be decoded ({type(exc).__name__})",
+                    attempts=pages,
+                    possibly_committed=False,
+                )
+                error.__cause__ = exc
+                self._record_failure(error)
+                _log_read_failure(error)
+                raise error from exc
+            except httpx.TransportError as exc:
+                error = _transport_error(
+                    projection.table.value, exc, pages, possibly_committed=False
+                )
+                self._record_failure(error)
+                _log_read_failure(error)
+                raise error from exc
+
+            if not response.is_success:
+                error = classify_http_error(
+                    projection.table.value,
+                    response.status_code,
+                    _bounded_body(response),
+                    attempts=pages,
+                    retry_after=None,
+                )
+                error.possibly_committed = False
+                self._record_failure(error)
+                _log_read_failure(error)
+                raise error
+
+            page_rows = self._decode_read_page(projection, response, pages)
+            if len(page_rows) > page_size:
+                error = SupabaseProtocolError(
+                    projection.table.value,
+                    "server returned more rows than the requested page size",
+                    http_status=response.status_code,
+                    attempts=pages,
+                    possibly_committed=False,
+                )
+                self._record_failure(error)
+                _log_read_failure(error)
+                raise error
+            rows.extend(page_rows)
+            if len(rows) > max_rows:
+                error = SupabaseProtocolError(
+                    projection.table.value,
+                    f"read exceeded the maximum row bound ({max_rows})",
+                    attempts=pages,
+                    possibly_committed=False,
+                )
+                self._record_failure(error)
+                _log_read_failure(error)
+                raise error
+            total = _content_range_total(response)
+            if total is not None and len(rows) >= total:
+                break
+            if len(page_rows) < page_size:
+                break
+
+        self._record_healthy()
+        logger.debug(
+            "supabase read complete",
+            extra={
+                "table": projection.table.value,
+                "pages": pages,
+                "rows": len(rows),
+                "total_known": total,
+            },
+        )
+        return ReadResult(
+            table=projection.table,
+            rows=tuple(rows),
+            attempts=pages,
+            pages=pages,
+            total_known=total,
+        )
+
+    def _decode_read_page(
+        self,
+        projection: TableProjection,
+        response: httpx.Response,
+        attempts: int,
+    ) -> list[Mapping[str, JsonValue]]:
+        """Decode one successful read page into a list of object rows."""
+        payload: JsonValue
+        if not response.content:
+            payload = None
+        else:
+            try:
+                payload = decode_json(response.text)
+            except JsonCodecError as exc:
+                error = SupabaseProtocolError(
+                    projection.table.value,
+                    str(exc),
+                    http_status=response.status_code,
+                    attempts=attempts,
+                    possibly_committed=False,
+                )
+                raise error from exc
+        if payload is None:
+            return []
+        if not isinstance(payload, list):
+            raise SupabaseProtocolError(
+                projection.table.value,
+                "read returned a non-array payload",
+                http_status=response.status_code,
+                attempts=attempts,
+                possibly_committed=False,
+            )
+        page_rows: list[Mapping[str, JsonValue]] = []
+        for index, item in enumerate(payload):
+            if not isinstance(item, Mapping):
+                raise SupabaseProtocolError(
+                    projection.table.value,
+                    f"read returned a non-object row at index {index}",
+                    http_status=response.status_code,
+                    attempts=attempts,
+                    possibly_committed=False,
+                )
+            page_rows.append(cast(Mapping[str, JsonValue], item))
+        return page_rows
 
     async def check_health(self) -> None:
         """Probe Supabase connectivity and report the result.
@@ -574,6 +802,66 @@ def _retry_after(response: httpx.Response) -> float | None:
     if seconds < 0:
         return None
     return min(float(seconds), MAX_RETRY_AFTER_SECONDS)
+
+
+def _validated_page_size(value: int) -> int:
+    """Validate a read page size against the documented bounds."""
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise TypeError("page_size must be an int")
+    if value < 1:
+        raise ValueError("page_size must be at least 1")
+    if value > READ_MAX_PAGE_SIZE:
+        raise ValueError(f"page_size must be at most {READ_MAX_PAGE_SIZE}")
+    return value
+
+
+def _validated_max_rows(value: int, page_size: int) -> int:
+    """Validate the absolute read row bound.
+
+    ``max_rows`` must be at least ``page_size`` and may never exceed the hard
+    absolute cap :data:`READ_ABSOLUTE_MAX_ROWS`.
+    """
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise TypeError("max_rows must be an int")
+    if value < page_size:
+        raise ValueError("max_rows must be at least page_size")
+    if value > READ_ABSOLUTE_MAX_ROWS:
+        raise ValueError(f"max_rows must be at most {READ_ABSOLUTE_MAX_ROWS}")
+    return value
+
+
+def _content_range_total(response: httpx.Response) -> int | None:
+    """Return the ``Content-Range`` total row count when the server provided it.
+
+    PostgREST answers a ``Range`` request with ``Content-Range: start-end/total``
+    (or ``*/total`` when it ignored the range). An absent or malformed header
+    yields ``None`` and the caller falls back to short-page detection.
+    """
+    raw = response.headers.get("Content-Range")
+    if raw is None:
+        return None
+    total_text = raw.rsplit("/", 1)[-1].strip()
+    if total_text in ("", "*"):
+        return None
+    try:
+        return int(total_text)
+    except ValueError:
+        return None
+
+
+def _log_read_failure(error: SupabaseError) -> None:
+    logger.error(
+        "supabase read failed",
+        extra={
+            "table": error.operation,
+            "attempts": error.attempts,
+            "error_type": type(error).__name__,
+            "retryable": error.retryable,
+            "possibly_committed": error.possibly_committed,
+            "http_status": error.http_status,
+            "code": error.code,
+        },
+    )
 
 
 def _log_failure(error: SupabaseError) -> None:

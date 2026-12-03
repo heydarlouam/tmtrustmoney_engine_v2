@@ -36,6 +36,12 @@ Ownership and consistency rules:
   No version comparison is applied during replacement;
 - internal collections are never exposed: read APIs return tuples or immutable
   domain objects;
+- Phase 5.5 adds a whole-engine load path: ``replace_snapshot`` validates one
+  :class:`StateSnapshot` (a disposable bundle of Supabase truth, never
+  authoritative) up front, then replaces the instrument registry, all accounts
+  and all orders. Replacement is synchronous and single-threaded: the three
+  stores are assigned sequentially (not swapped atomically), but a validation
+  failure leaves the previous state completely untouched;
 - public methods that take identifiers (``account``, ``snapshot``, ``orders``,
   ``order``, ``remove_order``) require actual :class:`uuid.UUID` instances; any
   other value raises ``TypeError`` naming the offending parameter (for example
@@ -47,7 +53,8 @@ from __future__ import annotations
 from collections.abc import Iterable
 from uuid import UUID
 
-from tmtrustmoney_engine.domain.models import Account, AccountSnapshot, Order
+from tmtrustmoney_engine.domain.models import Account, AccountSnapshot, Instrument, Order
+from tmtrustmoney_engine.state.snapshot import StateSnapshot
 
 
 def _require_uuid_type(value: object, parameter: str) -> None:
@@ -70,6 +77,8 @@ class AccountState:
         # account_id -> order_id -> Order. Insertion order is preserved so that
         # returned tuples are deterministic for a given sequence of calls.
         self._orders: dict[UUID, dict[UUID, Order]] = {}
+        # symbol -> Instrument. Insertion order is preserved.
+        self._instruments: dict[str, Instrument] = {}
 
     def account_ids(self) -> tuple[UUID, ...]:
         """The stored account ids, in insertion order."""
@@ -207,3 +216,47 @@ class AccountState:
 
         self._accounts[account.account_id] = account
         self._orders[account.account_id] = {order.id: order for order in incoming}
+
+    def instruments(self) -> tuple[Instrument, ...]:
+        """The stored instrument records, in insertion order."""
+        return tuple(self._instruments.values())
+
+    def instrument(self, symbol: str) -> Instrument | None:
+        """The stored instrument for ``symbol``, or ``None``.
+
+        Raises ``TypeError`` if ``symbol`` is not a string.
+        """
+        if not isinstance(symbol, str):
+            raise TypeError("symbol must be a string")
+        return self._instruments.get(symbol)
+
+    def replace_snapshot(self, snapshot: StateSnapshot) -> None:
+        """Replace the entire stored state with ``snapshot``, validation-first.
+
+        Replaces the instrument registry, all account records and all orders
+        wholesale from one validated :class:`StateSnapshot` (Phase 5.5). The
+        snapshot has already validated its own internal consistency — member
+        types, no duplicate account ids / order ids / instrument symbols, and
+        every order referencing an account present in the snapshot — so on
+        success accounts and orders missing from the snapshot disappear, and
+        previous state is never mutated on any validation failure.
+
+        Replacement is synchronous and single-threaded: the instrument registry,
+        accounts and orders are assigned as three sequential store assignments —
+        not swapped under a lock — so this is a validation-first replacement,
+        not a thread-safe atomic reference swap.
+
+        This is the whole-engine counterpart of
+        :meth:`replace_account_state`, which replaces a single account's record
+        and order collection. Incremental single-account
+        :meth:`upsert_account` / :meth:`upsert_order` remain available for
+        post-load updates of a slice.
+        """
+        if not isinstance(snapshot, StateSnapshot):
+            raise TypeError("snapshot must be a StateSnapshot")
+        self._instruments = {instrument.symbol: instrument for instrument in snapshot.instruments}
+        self._accounts = {account.account_id: account for account in snapshot.accounts}
+        orders_by_account: dict[UUID, dict[UUID, Order]] = {}
+        for order in snapshot.orders:
+            orders_by_account.setdefault(order.account_id, {})[order.id] = order
+        self._orders = orders_by_account

@@ -260,6 +260,69 @@ RPC_CONTRACTS: Final[Mapping[RpcName, RpcContract]] = MappingProxyType(
 )
 
 
+class ReadableTable(StrEnum):
+    """The confirmed Supabase tables the engine may read service-role.
+
+    These are the only tables the engine reads. The column projections below
+    mirror the confirmed Phase 5.1 schemas exactly as modelled in
+    :mod:`~tmtrustmoney_engine.domain.models`; no table, schema or column name
+    is invented here.
+    """
+
+    INSTRUMENTS = "instruments"
+    TRADING_ACCOUNTS = "trading_accounts"
+    ORDERS = "orders"
+
+
+@dataclass(frozen=True, slots=True)
+class TableProjection:
+    """A confirmed read projection for one table.
+
+    ``select`` is the explicit, confirmed column list and ``order`` the
+    deterministic ordering key (a unique, stable sort) used to page a table
+    without gaps or duplicates. Both are fixed contract constants: no caller
+    builds a ``select`` or ``order`` expression.
+    """
+
+    table: ReadableTable
+    select: str
+    order: str
+
+
+TABLE_PROJECTIONS: Final[Mapping[ReadableTable, TableProjection]] = MappingProxyType(
+    {
+        ReadableTable.INSTRUMENTS: TableProjection(
+            ReadableTable.INSTRUMENTS,
+            select=(
+                "symbol,display_name,kind,min_size,max_size,step_size,"
+                "price_precision,contract_size,enabled"
+            ),
+            order="symbol.asc",
+        ),
+        ReadableTable.TRADING_ACCOUNTS: TableProjection(
+            ReadableTable.TRADING_ACCOUNTS,
+            select=(
+                "account_id:id,user_id,balance,equity,floating_pnl,used_margin,"
+                "free_margin,pending_margin,margin_level,leverage,"
+                "liquidation_status,is_active,liquidated_at,liquidation_id"
+            ),
+            order="id.asc",
+        ),
+        ReadableTable.ORDERS: TableProjection(
+            ReadableTable.ORDERS,
+            select=(
+                "id,account_id,user_id,symbol,side,order_type,size,status,"
+                "leverage,margin,commission,pnl,version,entry_price,"
+                "pending_price,exit_price,take_profit,stop_loss,"
+                "client_request_id,execution_request_id,close_reason,"
+                "cancel_reason,reject_reason,liquidation_id,filled_at,closed_at"
+            ),
+            order="id.asc",
+        ),
+    }
+)
+
+
 def contract_for(name: RpcName) -> RpcContract:
     """Return the registered contract for ``name``."""
     return RPC_CONTRACTS[name]
@@ -281,11 +344,10 @@ def _optional_decimal_text(value: Decimal | None) -> JsonValue:
     return None if value is None else decimal_text(value)
 
 
-# SQL-confirmed bounds for the engine event-processing RPC arguments. The batch
-# size and lease duration ranges, and the financial retry delay 1-3600 s, are
-# documented by the SQL functions. The order/liquidation fail contracts confirm
-# only a non-negative retry delay (a scheduled retry must not be in the past);
-# their upper bound remains open (Q-007).
+# SQL-confirmed bounds for the engine event-processing RPC arguments, verified
+# against the live Supabase functions (Phase 5.5). The batch size and lease
+# duration ranges, and the retry delay 1-3600 s inclusive (default 30), apply to
+# all three fail RPCs (order, financial, liquidation).
 MIN_BATCH_SIZE: Final[int] = 1
 MAX_BATCH_SIZE: Final[int] = 50
 DEFAULT_BATCH_SIZE: Final[int] = 10
@@ -293,8 +355,8 @@ MIN_LEASE_SECONDS: Final[int] = 10
 MAX_LEASE_SECONDS: Final[int] = 300
 DEFAULT_LEASE_SECONDS: Final[int] = 60
 DEFAULT_RETRY_DELAY_SECONDS: Final[int] = 30
-MIN_FINANCIAL_RETRY_DELAY_SECONDS: Final[int] = 1
-MAX_FINANCIAL_RETRY_DELAY_SECONDS: Final[int] = 3600
+MIN_RETRY_DELAY_SECONDS: Final[int] = 1
+MAX_RETRY_DELAY_SECONDS: Final[int] = 3600
 
 
 def validate_worker_id(worker_id: str) -> None:
@@ -314,12 +376,6 @@ def _validate_int_range(name: str, value: int, low: int, high: int) -> None:
     """Reject a non-int, ``bool`` or out-of-range integer argument."""
     if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
         raise ValueError(f"{name} must be an integer in [{low}, {high}]")
-
-
-def _validate_non_negative_int(name: str, value: int) -> None:
-    """Reject a non-int, ``bool`` or negative integer argument."""
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise ValueError(f"{name} must be a non-negative integer")
 
 
 class RpcRequest(ABC):
@@ -701,7 +757,12 @@ class CompleteOrderEventRequest(RpcRequest):
 
 @dataclass(frozen=True, slots=True)
 class FailOrderEventRequest(RpcRequest):
-    """Fail an order event (``fail_order_event_v2``)."""
+    """Fail an order event (``fail_order_event_v2``).
+
+    The SQL contract confirms the retry delay as an integer in 1-3600 seconds
+    (inclusive) with default 30; zero, negative and out-of-range values are
+    rejected.
+    """
 
     rpc: ClassVar[RpcName] = RpcName.FAIL_ORDER_EVENT
 
@@ -715,7 +776,12 @@ class FailOrderEventRequest(RpcRequest):
         validate_worker_id(self.worker_id)
         if not isinstance(self.error, str) or not self.error.strip():
             raise ValueError("error must be a non-empty string")
-        _validate_non_negative_int("retry_delay_seconds", self.retry_delay_seconds)
+        _validate_int_range(
+            "retry_delay_seconds",
+            self.retry_delay_seconds,
+            MIN_RETRY_DELAY_SECONDS,
+            MAX_RETRY_DELAY_SECONDS,
+        )
 
     def arguments(self) -> dict[str, JsonValue]:
         return {
@@ -828,8 +894,8 @@ class FailFinancialEventRequest(RpcRequest):
         _validate_int_range(
             "retry_delay_seconds",
             self.retry_delay_seconds,
-            MIN_FINANCIAL_RETRY_DELAY_SECONDS,
-            MAX_FINANCIAL_RETRY_DELAY_SECONDS,
+            MIN_RETRY_DELAY_SECONDS,
+            MAX_RETRY_DELAY_SECONDS,
         )
 
     def arguments(self) -> dict[str, JsonValue]:
@@ -922,7 +988,12 @@ class CompleteLiquidationEventRequest(RpcRequest):
 
 @dataclass(frozen=True, slots=True)
 class FailLiquidationEventRequest(RpcRequest):
-    """Fail a liquidation event (``fail_liquidation_event_v2``)."""
+    """Fail a liquidation event (``fail_liquidation_event_v2``).
+
+    The SQL contract confirms the retry delay as an integer in 1-3600 seconds
+    (inclusive) with default 30; zero, negative and out-of-range values are
+    rejected.
+    """
 
     rpc: ClassVar[RpcName] = RpcName.FAIL_LIQUIDATION_EVENT
 
@@ -936,7 +1007,12 @@ class FailLiquidationEventRequest(RpcRequest):
         validate_worker_id(self.worker_id)
         if not isinstance(self.error, str) or not self.error.strip():
             raise ValueError("error must be a non-empty string")
-        _validate_non_negative_int("retry_delay_seconds", self.retry_delay_seconds)
+        _validate_int_range(
+            "retry_delay_seconds",
+            self.retry_delay_seconds,
+            MIN_RETRY_DELAY_SECONDS,
+            MAX_RETRY_DELAY_SECONDS,
+        )
 
     def arguments(self) -> dict[str, JsonValue]:
         return {

@@ -87,8 +87,9 @@ recovery — remains a later phase and is **not** part of Phase 3.
       and engine (service-role) context; `complete_pending_order_v2` stays
       registered but undocumented
 - [x] Client-side validation of the documented SQL bounds: worker id (engine id
-      rule), batch size 1–50, lease duration 10–300 s, financial retry delay
-      1–3600 s, order/liquidation retry delay non-negative
+      rule), batch size 1–50, lease duration 10–300 s, retry delay 1–3600 s
+      (integer, default 30) for financial, order and liquidation fails —
+      verified against the live SQL functions
 - [x] `AccountSnapshot` JSONB model: balance/equity/floating_pnl/used_margin/
       free_margin/pending_margin as `Decimal` (JSON numbers, never quoted
       strings), `margin_level` nullable, `float`/`bool` rejected, unknown extra
@@ -298,7 +299,8 @@ Phase 5.4A (typed V2 order-event parsing & execution calculations) — **Done**:
       under the fixed documented `EXECUTION_REQUEST_NAMESPACE`) so retries reuse
       the same durable id (D-029)
 - [x] `financial/execution.py`: pure, stateless order-execution calculations —
-      8-dp half-up rounding (`quantize` / `quantize_money`), `commission_for` =
+      8-dp half-up rounding (`quantize`, `ROUNDING_PRECISION` /
+      `ROUNDING_MODE`), `commission_for` =
       `(size / step_size) × 0.40`, `margin_for` =
       `(size × contract_size × price) / leverage` (leverage from the account),
       four `PendingTriggerKind` conditions with inclusive Bid/Ask boundaries
@@ -345,9 +347,35 @@ Phase 5.4B (complete pending order RPC contract) — **Done**:
       pending-order matching, execution orchestration or lifecycle wiring
       (still future work)
 
+Phase 5.5 (read-only Supabase state-loading foundation) — **Done**:
+
+- [x] `ReadableTable` / `TableProjection` / `TABLE_PROJECTIONS` registry for the
+       three confirmed tables (explicit select projection + unique, stable
+       ordering key); `trading_accounts` aliases its real `id` primary key to
+       `account_id` and orders by `id.asc`
+- [x] `SupabaseClient.read_table(...)` / `ReadResult`: bounded `Range`-based
+       pagination (per-request page cap), completeness via `Content-Range`
+       total or short-page detection, a hard absolute row bound, and the
+       existing error taxonomy with `possibly_committed=False` (reads never
+       commit)
+- [x] Strict row→domain parsers (`integrations/supabase/reads.py`) for
+       Instrument/Account/Order: `Decimal` never float, UUID canonicalised,
+       timestamps normalised to UTC, domain-rejected rows become
+       `SupabaseProtocolError` naming the row and cause
+- [x] Immutable `StateSnapshot` bundle with internal-consistency validation
+       (no duplicate symbols / account ids / order ids; orders reference
+       present accounts)
+- [x] Instrument registry + atomic `replace_snapshot()` in `AccountState`
+- [x] `app/account_state_loader.py` concurrent multi-read orchestration
+       (`load_account_state_snapshot` / `load_and_replace`)
+- [x] Unit tests via `httpx.MockTransport` only (no schema/RPC changes, no
+       network, no float)
+- [x] Documentation updates (ARCHITECTURE, DECISIONS D-030, CHANGELOG, README)
+
 Still planned in Phase 5:
 
-- [ ] Account state loaded from Supabase and reconciled
+- [ ] Account-state reconciliation with Supabase truth (the read-only loading
+      foundation is done, Phase 5.5)
 - [ ] Execution results handed to financial event processing
 - [ ] Order event processing wired into the lifecycle
 - [ ] Position model once the architecture establishes one (Q-008)

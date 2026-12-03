@@ -18,7 +18,8 @@ Contents:
   step_size) x 0.40``; margin = ``(size x contract_size x price) / leverage``
   (leverage from the account, never hardcoded);
 - the single rounding policy: 8 decimal places, half-up, matching PostgreSQL
-  ``numeric`` round semantics; currency snapshot cells are quantised to 2 dp;
+  ``numeric`` round semantics, applied uniformly to money, margin, and margin
+  level;
 - account snapshot formulas (equity, margin level) and the pending-margin
   transfer on fill/reject.
 
@@ -47,10 +48,6 @@ from tmtrustmoney_engine.domain.models import AccountSnapshot, MarketQuote, Orde
 ROUNDING_PRECISION = Decimal("0.00000001")
 ROUNDING_MODE = ROUND_HALF_UP
 
-# Currency snapshot cells (balance, equity, floating_pnl, free_margin) are
-# quantised to cents; used/pending margin and margin_level keep 8 dp.
-MONEY_PRECISION = Decimal("0.01")
-
 # Commission per step-size unit (confirmed rule, Phase 5.4A).
 COMMISSION_PER_STEP = Decimal("0.40")
 
@@ -72,11 +69,6 @@ def quantize(value: Decimal, precision: Decimal = ROUNDING_PRECISION) -> Decimal
     if not isinstance(value, Decimal):
         raise TypeError("value must be a Decimal")
     return value.quantize(precision, rounding=ROUNDING_MODE)
-
-
-def quantize_money(value: Decimal) -> Decimal:
-    """Quantise a currency snapshot cell to cents."""
-    return quantize(value, MONEY_PRECISION)
 
 
 def _require_decimal(value: object, name: str) -> Decimal:
@@ -247,10 +239,10 @@ def execution_price(
 
 
 def compute_equity(balance: Decimal, floating_pnl: Decimal) -> Decimal:
-    """Equity = balance + floating PnL (rounded to cents)."""
+    """Equity = balance + floating PnL, at 8 dp."""
     balance = _require_decimal(balance, "balance")
     floating_pnl = _require_decimal(floating_pnl, "floating_pnl")
-    return quantize_money(balance + floating_pnl)
+    return quantize(balance + floating_pnl)
 
 
 def compute_margin_level(equity: Decimal, used_margin: Decimal) -> Decimal | None:
@@ -280,8 +272,8 @@ def apply_pending_fill(
     Confirmed transfer (Phase 5.4A): the reserved ``margin`` moves from
     ``pending_margin`` to ``used_margin``, and ``commission`` is deducted from
     the balance. Equity is recomputed from the new balance and the unchanged
-    floating PnL; free margin and margin level follow. All currency cells are
-    quantised to cents; used/pending margin keep 8 dp.
+    floating PnL; free margin and margin level follow. Every resulting cell is
+    quantised to 8 dp.
 
     Raises ``SnapshotCalculationError`` when the transfer is impossible: margin
     or commission negative, or margin exceeding the pending margin.
@@ -294,9 +286,9 @@ def apply_pending_fill(
 
     new_pending = snapshot.pending_margin - margin
     new_used = snapshot.used_margin + margin
-    new_balance = quantize_money(snapshot.balance - commission)
+    new_balance = quantize(snapshot.balance - commission)
     new_equity = compute_equity(new_balance, snapshot.floating_pnl)
-    new_free = quantize_money(new_balance + snapshot.floating_pnl - new_used - new_pending)
+    new_free = quantize(new_balance + snapshot.floating_pnl - new_used - new_pending)
     new_margin_level = compute_margin_level(new_equity, new_used)
 
     return AccountSnapshot(
@@ -325,7 +317,7 @@ def apply_pending_reject(snapshot: AccountSnapshot, *, margin: Decimal) -> Accou
         raise SnapshotCalculationError("margin exceeds the pending margin available for this order")
 
     new_pending = snapshot.pending_margin - margin
-    new_free = quantize_money(
+    new_free = quantize(
         snapshot.balance + snapshot.floating_pnl - snapshot.used_margin - new_pending
     )
 

@@ -9,6 +9,81 @@ in `ROADMAP.md`, not here.
 
 ## [Unreleased]
 
+### Phase 5.5 — Read-only Supabase state-loading foundation
+
+Implements a typed, read-only state-loading foundation: confirmed-table reads
+through PostgREST with explicit column projections and deterministic ordering,
+strict row-to-domain parsers, an immutable validated bundle, and validated
+full-state replacement in `AccountState`. Read-only throughout — no SQL
+interface, no Supabase schema/RPC changes, no workers or lifecycle wiring; no
+new dependencies; no network in tests (`httpx.MockTransport` only).
+
+#### Added
+
+- `integrations/supabase/contracts.py` — `ReadableTable` enum, `TableProjection`
+  frozen dataclass and the `TABLE_PROJECTIONS` registry covering `instruments`,
+  `trading_accounts` and `orders` with explicit column projections and unique,
+  stable ordering keys (page without gaps).
+- `integrations/supabase/rpc.py` — `SupabaseClient.read_table(...)` +
+  `ReadResult`: bounded `Range`-based pagination (per-request page cap),
+  completeness via `Content-Range` total or short-page detection, a hard
+  absolute row bound, and reuse of the existing error taxonomy with
+  `possibly_committed=False` on every failure (reads never commit).
+- `integrations/supabase/reads.py` — strict row→domain parsers
+  (`parse_instrument_row`, `parse_account_row`, `parse_order_row`) and public
+  fetch functions (`load_instruments`, `load_trading_accounts`,
+  `load_orders`); fractional numbers become `Decimal`, UUID/timestamp columns
+  are canonicalised to UUID/UTC, and any row the domain rejects is a
+  `SupabaseProtocolError` naming the row and cause.
+- `state/snapshot.py` — immutable `StateSnapshot` bundle that validates member
+  types and internal consistency (no duplicate instrument symbols / account
+  ids / order ids; every order references a present account).
+- `state/account_state.py` — instrument registry (`instruments()` /
+  `instrument(symbol)`) and `replace_snapshot()` whole-state replacement.
+- `app/account_state_loader.py` — composition-root orchestration:
+  `load_account_state_snapshot(client)` reads the three tables concurrently into
+  one validated snapshot; `load_and_replace(client, state)` applies it
+  atomically, leaving `state` untouched on any failure.
+- Tests — `test_supabase_reads.py` (URL/headers/pagination/completeness/failure
+  classification), `test_supabase_read_parsers.py` (happy paths and rejection
+  modes for all three tables), `test_state_snapshot.py` (bundle validation) and
+  `test_account_state_loader.py` (end-to-end load + atomic replace + failure
+  leaves state untouched).
+
+#### Changed
+
+- `docs/ARCHITECTURE.md`, `docs/DECISIONS.md` (new D-030), `docs/ROADMAP.md`,
+  `README.md` — document the read-only load path, its bounds and the
+  non-atomic multi-table limitation.
+
+#### Corrected (Phase 5.5 review)
+
+- `state/account_state.py` — `replace_snapshot()` no longer overwrites
+  same-account orders: it preserves every order, groups by `account_id` then
+  order `id`, keeps insertion order per account, and clears orders absent from
+  the new snapshot. Replacement is a validated, synchronous/sequential store
+  assignment — **not** a thread-safe atomic reference swap.
+- `integrations/supabase/rpc.py` — `read_table()` now enforces the hard row
+  bound immediately after each page is appended, before the `Content-Range`
+  completion and short-page exit conditions; `_validated_max_rows()` rejects
+  `max_rows > READ_ABSOLUTE_MAX_ROWS`.
+- `state/snapshot.py` — `instruments`, `accounts` and `orders` are normalised
+  to tuples in `__post_init__`, so mutable list inputs cannot mutate the frozen
+  snapshot after construction.
+- `integrations/supabase/contracts.py` — all three fail request contracts
+  (`FailOrderEventRequest`, `FailFinancialEventRequest`,
+  `FailLiquidationEventRequest`) validate `retry_delay_seconds` against the
+  confirmed SQL range 1–3600 s inclusive (default 30), verified against the live
+  Supabase functions (Q-007 retry bound closed).
+- `integrations/supabase/contracts.py` — `TABLE_PROJECTIONS` for
+  `trading_accounts` aliases the real `id` primary key to the parser's expected
+  `account_id` response key (`account_id:id`) and orders by `id.asc` (verified
+  against the live schema).
+- Financial precision confirmed against the live database: the account snapshot
+  columns are `numeric(24,8)`, matching the engine's single 8-decimal rounding
+  policy.
+
+
 ### Phase 5.4A — Typed V2 order-event parsing & order-execution calculations
 
 Implements the typed parser that turns one claimed order-event row (from
@@ -46,7 +121,8 @@ dependencies; no network access in code or tests.
 - `financial/execution.py` — the order-execution calculation module:
   - single rounding policy: 8 decimal places, half-up (`ROUNDING_PRECISION` /
     `ROUNDING_MODE`), matching PostgreSQL `numeric` round semantics;
-    `quantize` / `quantize_money` (currency cells to cents);
+    `quantize` is the shared rounding function, applied uniformly to balance,
+    equity, floating PnL, free/used/pending margin and margin level;
   - `commission_for` = `(size / step_size) × 0.40`; `margin_for` =
     `(size × contract_size × price) / leverage` (leverage from the account,
     never hardcoded);
@@ -472,8 +548,8 @@ and no live project was contacted.
   the exact `p_*` argument names (including the different argument order of
   `complete_financial_event_v2`) and client-side validation of the documented
   SQL bounds (worker id per the engine-id rule, batch size 1–50, lease duration
-  10–300 s, financial retry delay 1–3600 s, order/liquidation retry delay
-  non-negative).
+  10–300 s, and retry delay 1–3600 s (integer, default 30) for all three of
+  the financial, order and liquidation fail requests).
 - `AccountSnapshot` JSONB model: `balance`, `equity`, `floating_pnl`,
   `used_margin`, `free_margin`, `pending_margin` must be `Decimal` (encoded as
   JSON numbers, never quoted strings), `margin_level` may be `None` (JSON null),
@@ -499,9 +575,9 @@ and no live project was contacted.
 - Added `config/settings.py:validate_engine_id()`; `from_env` uses it, keeping
   the existing `TM_ENGINE_ID` error message and rule.
 - Decisions D-022 (event-processing contracts are client-validated and never
-  wire-retried) and Q-007 (event record columns / completion-result schemas /
-  order/liquidation retry-delay upper bound remain open); the financial retry
-  delay is confirmed as 1–3600 s. Q-002 is resolved for the RPC signatures.
+  wire-retried) and Q-007 (event record columns / completion-result schemas)
+  are recorded; the retry-delay bound for all three queues is confirmed as
+  1–3600 s (integer, default 30). Q-002 is resolved for the RPC signatures.
   Phase references in the roadmap, architecture and decisions docs
   are renumbered (price feed is now Phase 4).
 - `marketdata/client.py`, `state/market_state.py` and `pyproject.toml` phase

@@ -33,7 +33,7 @@ def _snapshot() -> dict[str, JsonValue]:
         "used_margin": Decimal("2000.00"),
         "free_margin": Decimal("7500.25"),
         "pending_margin": Decimal("0.00"),
-        "margin_level": Decimal("80.50"),
+        "margin_level": Decimal("475.0125"),
     }
 
 
@@ -114,7 +114,7 @@ def test_normal_response_preserves_decimal_snapshot_values() -> None:
         )
     )
     assert parsed.account_snapshot is not None
-    assert parsed.account_snapshot["margin_level"] == Decimal("80.50")
+    assert parsed.account_snapshot["margin_level"] == Decimal("475.0125")
     assert parsed.account_snapshot["balance"] == Decimal("10000.00")
 
 

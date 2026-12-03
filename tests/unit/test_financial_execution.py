@@ -30,7 +30,6 @@ from tmtrustmoney_engine.financial.execution import (
     margin_for,
     pending_trigger_kind,
     quantize,
-    quantize_money,
 )
 
 _UTC_TS = datetime(2026, 12, 3, 12, 0, 0, tzinfo=UTC)
@@ -90,11 +89,6 @@ def test_quantize_rounds_half_up_at_eight_decimals() -> None:
 def test_quantize_rejects_non_decimal() -> None:
     with pytest.raises(TypeError):
         quantize(1.005)  # type: ignore[arg-type]
-
-
-def test_quantize_money_rounds_to_cents() -> None:
-    assert quantize_money(Decimal("9500.255")) == Decimal("9500.26")
-    assert quantize_money(Decimal("9500.254")) == Decimal("9500.25")
 
 
 # --------------------------------------------------------------------------- #
@@ -448,6 +442,13 @@ def test_compute_equity_adds_floating_pnl() -> None:
     assert compute_equity(Decimal("10000.00"), Decimal("-499.75")) == Decimal("9500.25")
 
 
+def test_compute_equity_preserves_eight_decimal_precision() -> None:
+    # 10000.123456785 - 0.12345678 = 10000.000000005: half-up keeps sub-cent digits.
+    assert compute_equity(Decimal("10000.123456785"), Decimal("-0.12345678")) == Decimal(
+        "10000.00000001"
+    )
+
+
 def test_compute_margin_level_is_ratio_times_hundred() -> None:
     assert compute_margin_level(Decimal("9500.25"), Decimal("2000")) == Decimal("475.0125")
 
@@ -483,6 +484,31 @@ def test_apply_pending_fill_moves_reserved_margin_and_deducts_commission() -> No
     assert filled.margin_level == Decimal("444.26666667")
 
 
+def test_apply_pending_fill_preserves_sub_cent_precision() -> None:
+    snapshot = _snapshot(
+        balance=Decimal("10000.12345678"),
+        equity=Decimal("10000.12345679"),
+        floating_pnl=Decimal("0.00000001"),
+        used_margin=Decimal("2000.00"),
+        free_margin=Decimal("7750.12345676"),
+        pending_margin=Decimal("250.00000003"),
+        margin_level=Decimal("500.00617284"),
+    )
+    filled = apply_pending_fill(
+        snapshot, margin=Decimal("250.00000003"), commission=Decimal("4.00000001")
+    )
+
+    assert filled.balance == Decimal("9996.12345677")
+    assert filled.used_margin == Decimal("2250.00000003")
+    assert filled.pending_margin == Decimal("0.00000000")
+    assert filled.equity == Decimal("9996.12345678")
+    assert filled.free_margin == Decimal("7746.12345675")
+    assert filled.margin_level == Decimal("444.27215363")
+    # The produced snapshot satisfies the exact account formulas.
+    assert filled.equity == filled.balance + filled.floating_pnl
+    assert filled.free_margin == filled.equity - filled.used_margin - filled.pending_margin
+
+
 def test_apply_pending_fill_rejects_margin_over_pending() -> None:
     with pytest.raises(SnapshotCalculationError) as excinfo:
         apply_pending_fill(_snapshot(), margin=Decimal("250.01"), commission=Decimal("4.00"))
@@ -505,6 +531,26 @@ def test_apply_pending_reject_releases_reserved_margin() -> None:
     assert rejected.free_margin == Decimal("8000.00")
     assert rejected.equity == Decimal("10000.00")
     assert rejected.margin_level == Decimal("500.00")
+
+
+def test_apply_pending_reject_preserves_sub_cent_precision() -> None:
+    snapshot = _snapshot(
+        balance=Decimal("10000.12345678"),
+        equity=Decimal("10000.12345679"),
+        floating_pnl=Decimal("0.00000001"),
+        used_margin=Decimal("2000.00"),
+        free_margin=Decimal("7750.12345676"),
+        pending_margin=Decimal("250.00000003"),
+        margin_level=Decimal("500.00617284"),
+    )
+    rejected = apply_pending_reject(snapshot, margin=Decimal("250.00000003"))
+
+    assert rejected.balance == Decimal("10000.12345678")
+    assert rejected.pending_margin == Decimal("0.00000000")
+    assert rejected.free_margin == Decimal("8000.12345679")
+    assert rejected.equity == Decimal("10000.12345679")
+    assert rejected.margin_level == Decimal("500.00617284")
+    assert rejected.free_margin == rejected.equity - rejected.used_margin - rejected.pending_margin
 
 
 def test_apply_pending_reject_rejects_margin_over_pending() -> None:

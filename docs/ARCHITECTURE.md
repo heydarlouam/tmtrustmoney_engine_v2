@@ -281,7 +281,17 @@ trading accounts and their orders (see `DECISIONS.md`, D-027):
   unchanged;
 - internal collections are never exposed — read APIs return tuples or
   immutable domain objects, and unknown account ids yield empty tuples or
-  `None`.
+  `None`;
+- Phase 5.5 adds a whole-engine load path: `replace_snapshot()` replaces the
+  instrument registry, all accounts and all orders from one validated
+  `StateSnapshot`; the snapshot validates its own internal consistency (member
+  types, no duplicate account ids / order ids / instrument symbols, every
+  order referencing a present account) before anything is changed. The
+  replacement then applies the collections sequentially to the store — a
+  validated, all-or-nothing replacement, not a thread-safe atomic reference
+  swap. `trading_accounts` has no `account_id` column: the projection aliases
+  the real `id` primary key to the parser's `account_id` response key and
+  orders by `id.asc` (verified against the live schema).
 
 Rules: derived and disposable — rebuildable from Supabase and the feed; never
 authoritative; each slice is mutated only by its owning component (the market
@@ -290,6 +300,13 @@ data client publishes accepted quotes into `MarketState`).
 Current state: market state implemented (Phase 4.3); account state implemented
 (Phase 5.2), built by `build_account_state()` in `app/composition.py` as a
 non-lifecycle container (not wired into the `Application`, no consumers yet).
+Phase 5.5 added the read-only load foundation: `SupabaseClient.read_table`
+(typed PostgREST reads with bounded `Range` pagination, `Content-Range`
+completeness and a hard row bound), the strict parsers in
+`integrations/supabase/reads.py`, the immutable `StateSnapshot`, and
+`app/account_state_loader.py` (`load_account_state_snapshot` /
+`load_and_replace`). It is not yet wired into the lifecycle; reconciliation
+with Supabase remains planned (see ROADMAP).
 
 ### Order processing (`orders/`)
 
@@ -389,9 +406,10 @@ results from it. It performs no I/O and mutates nothing; every money, price and
 quantity is `Decimal` (D-004):
 
 - the single rounding policy: 8 decimal places, half-up
-  (`ROUNDING_PRECISION` / `ROUNDING_MODE`), matching PostgreSQL `numeric` round
-  semantics; `quantize` / `quantize_money` (currency snapshot cells quantised to
-  cents);
+  (`ROUNDING_PRECISION` = `0.00000001`, `ROUNDING_MODE` = `ROUND_HALF_UP`),
+  matching PostgreSQL `numeric` round semantics; `quantize` is the shared
+  rounding function, applied uniformly to balance, equity, floating PnL, free /
+  used / pending margin and margin level;
 - `commission_for` = `(size / step_size) × 0.40`; `margin_for` =
   `(size × contract_size × price) / leverage`, with leverage taken from the
   account (never hardcoded);
@@ -437,6 +455,10 @@ Current state: planned (Phase 7). Margin rules and thresholds are not defined
 yet and will be recorded in `DECISIONS.md` before implementation.
 
 ### Event pipeline (`events/`)
+
+The event-processing pipeline in this section is planned and not yet
+implemented: no event workers, polling or background processing exist, so none
+of these steps currently execute retries.
 
 `events/queue.py` — claim, lease, extend, acknowledge, fail and retry events
 using `TM_ENGINE_ID` as the owner.
@@ -705,7 +727,8 @@ above is the contract; the boundary module is the single adapter underneath it.
 4. Financial consequences are applied through the Supabase RPCs, idempotently.
    The effect commits only when the RPC succeeds; a failure leaves the event
    eligible for retry and no in-memory state has been advanced.
-5. The event is acknowledged, or failed with a reason and scheduled for retry.
+5. The event is acknowledged, or failed with a reason and scheduled for retry
+   (planned; the event processors are not yet implemented).
 6. Prices pushed by the Cloudflare worker update market state immediately and
    trigger liquidation evaluation; no database polling is required. An account
    that must be liquidated is evaluated as a whole and committed with one

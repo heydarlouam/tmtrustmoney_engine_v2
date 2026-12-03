@@ -372,8 +372,9 @@ itself is not (Q-006), so no schema may be assumed from it.
 modelled as typed request objects whose `arguments()` methods are the exact
 `p_*` mappings. The client validates the documented SQL bounds before sending:
 worker id (the same rule as `TM_ENGINE_ID`), batch size 1–50, lease duration
-10–300 s, a financial retry delay of 1–3600 s, and a non-negative retry delay
-for order/liquidation fails. `p_account_snapshot` is an
+10–300 s, and a retry delay of 1–3600 s (integer, default 30) for each of the
+financial, order and liquidation fail requests, verified against the live
+Supabase functions. `p_account_snapshot` is an
 `AccountSnapshot` whose monetary fields must be `Decimal` (JSON numbers, never
 quoted strings — complementing D-020), `margin_level` may be `None` (JSON null),
 and `float`/`bool` are rejected; unknown JSONB fields are preserved.
@@ -702,9 +703,13 @@ Confirmed contract points:
   must reuse the same durable id.
 - **The single rounding policy.** 8 decimal places, half-up
   (`ROUNDING_PRECISION` = `0.00000001`, `ROUNDING_MODE` = `ROUND_HALF_UP`),
-  matching PostgreSQL `numeric` round semantics. Currency snapshot cells
-  (`balance`, `equity`, `floating_pnl`, `free_margin`) quantise to cents
-  (`MONEY_PRECISION` = `0.01`); used/pending margin and margin level keep 8 dp.
+  matching PostgreSQL `numeric` round semantics. `quantize` is the shared
+  rounding function, applied uniformly to every account-snapshot cell — balance,
+  equity, floating PnL, free/used/pending margin, and margin level. An earlier
+  draft quantised currency cells to cents (`MONEY_PRECISION` = `0.01`,
+  `quantize_money`); that split policy was superseded so all snapshot cells share
+  the same 8-dp precision. The live database confirms the account financial
+  snapshot columns are `numeric(24,8)`.
 - **Commission and margin formulas.** `commission_for` = `(size / step_size) ×
   0.40`; `margin_for` = `(size × contract_size × price) / leverage`, with
   `leverage` taken from the account (never hardcoded). Both results are quantised
@@ -745,6 +750,61 @@ guessing. Calculations stay pure, `Decimal`-only and deterministic; the Bid/Ask
 mapping is mirrored from D-028 and both sides are covered by tests. New
 execution rules are added only from confirmed decisions.
 
+## D-030 — Read-only Supabase state-loading foundation (Phase 5.5)
+
+**Decision:** Phase 5.5 adds a read-only state-loading foundation. The engine
+reads the three confirmed tables (`instruments`, `trading_accounts`, `orders`)
+through PostgREST with the registered column projections and deterministic,
+stable ordering (`TABLE_PROJECTIONS`), pages with bounded `Range` requests and
+stops by `Content-Range` total or short page, and caps a single read at an
+absolute row bound. Rows pass through strict type-to-domain parsers
+(`integrations/supabase/reads.py`) so the rest of the engine never sees untyped
+JSON, and the result is bundled into an immutable `StateSnapshot` that validates
+its own internal consistency before `AccountState.replace_snapshot` swaps the
+whole stored state atomically.
+
+Confirmed rules:
+
+- **No generic SQL interface.** Reads go through the same service-role
+  `httpx` client and the same error taxonomy as RPCs, restricted to the
+  registry's table/projection/order triple. There is no ad-hoc `select`/`order`
+  construction and no way to read an unconfirmed table.
+- **Reads never commit, so failures carry `possibly_committed=False`.**
+  `GET` against `rest/v1/{table}` cannot mutate; therefore every read failure —
+  HTTP status, transport, malformed success body, overfull page, exceeded row
+  bound — is a classified error with `possibly_committed=False`. Reads are also
+  single-attempt: there is no durable request id to replay, and a transient
+  failure aborts the whole read (idempotent to re-issue).
+- **Strict parsing.** Fractional JSON numbers decode as `Decimal` (never
+  `float`, D-004/D-020); `UUID` columns are canonical text converted to `UUID`;
+  `timestamptz` columns must be ISO-8601 and timezone-aware, normalised to
+  UTC. A row the domain model rejects (wrong type, missing key, unknown enum
+  member, constraint violation) becomes a `SupabaseProtocolError` naming the
+  row index and the cause — never silently repaired.
+- **The bundle is internally consistent but not one atomic database snapshot.**
+  Each table is read independently and concurrently, so a `StateSnapshot`
+  reflects three separate read timestamps. The loader documents this limit;
+  readers and consumers treat loaded state as derived and disposable and must
+  reconcile it with Supabase before relying on it (D-027).
+- **Full-state replacement is validated and all-or-nothing.** `replace_snapshot`
+  validates the whole bundle up front and then applies the instrument registry,
+  all accounts and all orders sequentially to the store — not a thread-safe
+  atomic reference swap; any validation failure leaves previous state unchanged.
+
+**Why:** the engine needs its own view of the confirmed tables to validate and
+execute against (account margin, instruments, order history), but Supabase
+remains the source of truth and the engine does not own tables or write SQL.
+Typed, strictly validated reads keep the rest of the engine on domain objects
+and give the later reconciliation step (ROADMAP) a defined, testable base.
+Read-only throughout keeps the phase free of write-path risk and of new
+schema/RPC surface.
+
+**Constraint:** the loader is a read path only — it never mutates Supabase, is
+not wired into the application lifecycle yet (no consumers), performs no
+business logic past parsing/validation, and must not bypass the projection
+registry or the established error taxonomy. New tables may be added to the read
+path only via the registry, and the per-table row-bound cap stays enforced.
+
 ## Open questions
 
 ### Q-001 — Dependency pinning strategy
@@ -773,8 +833,8 @@ variant with `idempotent: true` carrying `status`/`entry_price`/`margin`/
 `commission`/`reject_reason` only.
 
 What remains open is the *shape of the returned data*, not the signatures:
-event table columns, the internal schema of the completion result objects and
-the order/liquidation retry-delay upper bound (Q-007). The event pipeline stays
+event table columns and the internal schema of the completion result objects.
+The event pipeline stays
 unimplemented until those are confirmed.
 
 ### Q-005 — Optional numeric arguments of `create_order_request_v2`
@@ -849,10 +909,19 @@ The 12 event-processing RPC signatures and validation bounds are confirmed
   liquidation outcome `liquidated` with an orders array). The internal keys of
   the returned object are not pinned.
 - `fail_*_event_v2` returns a status string; the known values are `not_owned`,
-  `pending`, `failed`, `retry_scheduled` (preserved verbatim). The financial
-  retry delay is confirmed as 1–3600 s; the order/liquidation retry-delay upper
-  bound is still unconfirmed — the engine validates only that those delays are
-  non-negative.
+  `pending`, `failed`, `retry_scheduled` (preserved verbatim). All three
+  `p_retry_delay_seconds` parameters are integers in [1, 3600] with an engine
+  default of 30 seconds — verified against the live Supabase functions (this
+  part of Q-007 is closed). Retry scheduling differs per queue: order retries use a
+  fixed delay, financial retries use exponential backoff capped at 3600 seconds,
+  and liquidation retries use a fixed delay. The Python contracts reject blank
+  or non-string errors and send the supplied error text verbatim. SQL error
+  persistence differs per function: order trims the message, falls back for
+  blank, and truncates to 2000 characters; financial falls back for NULL and
+  truncates to 4000; liquidation falls back for NULL and truncates to 2000.
+  These RPC bindings are client-side contracts only — the engine event
+  processors are not yet implemented, so they are not active runtime retry
+  orchestration.
 
 Confirm these shapes before any worker consumes a batch or result.
 
