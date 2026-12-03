@@ -758,9 +758,19 @@ Resolved. The names, argument lists, auth contexts and return kinds of the 12
 engine event-processing RPCs (`claim_*_events_v2`, `complete_*_event_v2`,
 `renew_*_event_lease_v2`, `fail_*_event_v2` for order, financial and liquidation
 events) are confirmed and modelled in `integrations/supabase/contracts.py`
-(Phase 3). `complete_pending_order_v2` remains registered but is deliberately
-undocumented: its signature is not confirmed, and no request model exists for
-it.
+(Phase 3). `complete_pending_order_v2` is also confirmed (Phase 5.4B) and
+modelled as `CompletePendingOrderRequest`: its exact four arguments are
+`p_order_id uuid`, `p_execution_request_id uuid`, `p_order_result jsonb` and
+`p_account_snapshot jsonb`, it runs in the ENGINE context, and it returns a
+single `jsonb` object. The SQL idempotency key for a pending execution is the
+deterministic `execution_request_id`; there is no generic `p_request_id`
+argument, so the client never structurally retries this RPC.
+
+The response has two variants, both parsed by `parse_complete_pending_order`:
+a normal (non-idempotent) variant with `idempotent: false` carrying
+`outcome`/`status`/`reason`/`account_snapshot`, and an idempotent replay
+variant with `idempotent: true` carrying `status`/`entry_price`/`margin`/
+`commission`/`reject_reason` only.
 
 What remains open is the *shape of the returned data*, not the signatures:
 event table columns, the internal schema of the completion result objects and

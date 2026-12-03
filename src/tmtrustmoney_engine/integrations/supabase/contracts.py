@@ -27,9 +27,10 @@ Engine processing RPCs (claim/complete/renew/fail for orders, financial events
 and liquidation) have confirmed argument lists and are modelled here. They do
 not carry a ``p_request_id``, so the client can never retry them structurally:
 their safety comes from the SQL-side idempotency of completion and claim
-ownership, never from client replay. ``complete_pending_order_v2`` is
-registered but deliberately not modelled: its signature is not confirmed in
-this repository.
+ownership, never from client replay. ``complete_pending_order_v2`` is also
+confirmed (Phase 5.4B) and modelled here: its deterministic
+``execution_request_id`` is the SQL idempotency key for a pending execution,
+not the generic ``p_request_id`` used by the Supabase client's retry policy.
 """
 
 from __future__ import annotations
@@ -76,8 +77,7 @@ class RpcName(StrEnum):
     # C. Liquidation enqueue
     ENQUEUE_LIQUIDATION = "enqueue_liquidation_v2"
 
-    # D. Engine event processing (signatures confirmed in Phase 3; only
-    # complete_pending_order_v2 remains unconfirmed)
+    # D. Engine event processing (signatures confirmed; Phase 3 and 5.4B)
     CLAIM_ORDER_EVENTS = "claim_order_events_v2"
     COMPLETE_ORDER_EVENT = "complete_order_event_v2"
     COMPLETE_PENDING_ORDER = "complete_pending_order_v2"
@@ -204,9 +204,14 @@ _CONTRACTS: Final[tuple[RpcContract, ...]] = (
     RpcContract(
         RpcName.COMPLETE_ORDER_EVENT, RpcAuthContext.ENGINE, "json", arguments_documented=True
     ),
-    # complete_pending_order_v2 remains unconfirmed; deliberately not modelled.
+    # complete_pending_order_v2 is confirmed (Phase 5.4B): returns a single
+    # jsonb object and returns no p_request_id; its deterministic
+    # execution_request_id is the SQL idempotency key for a pending execution.
     RpcContract(
-        RpcName.COMPLETE_PENDING_ORDER, RpcAuthContext.ENGINE, None, arguments_documented=False
+        RpcName.COMPLETE_PENDING_ORDER,
+        RpcAuthContext.ENGINE,
+        "json",
+        arguments_documented=True,
     ),
     RpcContract(
         RpcName.RENEW_ORDER_EVENT_LEASE, RpcAuthContext.ENGINE, "boolean", arguments_documented=True
@@ -964,4 +969,36 @@ class RenewLiquidationEventLeaseRequest(RpcRequest):
             "p_event_id": str(self.event_id),
             "p_worker_id": self.worker_id,
             "p_lease_seconds": self.lease_seconds,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CompletePendingOrderRequest(RpcRequest):
+    """Complete a pending order execution (``complete_pending_order_v2``).
+
+    The deterministic ``execution_request_id`` is the SQL idempotency key for
+    a pending execution. It is **not** the generic ``p_request_id`` used by the
+    Supabase client's structural retry policy, so this request is never
+    generically retry-safe (``retry_safe`` stays ``False``).
+    """
+
+    rpc: ClassVar[RpcName] = RpcName.COMPLETE_PENDING_ORDER
+
+    order_id: UUID
+    execution_request_id: UUID
+    order_result: Mapping[str, object]
+    account_snapshot: AccountSnapshot
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.order_id, UUID):
+            raise ValueError("order_id must be a UUID")
+        if not isinstance(self.execution_request_id, UUID):
+            raise ValueError("execution_request_id must be a UUID")
+
+    def arguments(self) -> dict[str, JsonValue]:
+        return {
+            "p_order_id": str(self.order_id),
+            "p_execution_request_id": str(self.execution_request_id),
+            "p_order_result": normalize_json_value(dict(self.order_result)),
+            "p_account_snapshot": self.account_snapshot.to_json_value(),
         }

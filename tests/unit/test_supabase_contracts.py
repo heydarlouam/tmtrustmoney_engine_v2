@@ -17,8 +17,10 @@ import pytest
 
 from tmtrustmoney_engine.integrations.supabase.contracts import (
     RPC_CONTRACTS,
+    AccountSnapshot,
     AdminEventType,
     CloseReason,
+    CompletePendingOrderRequest,
     CreateAdminBalanceAdjustment,
     CreateAdminTransactionDecision,
     CreateCancelOrderRequest,
@@ -40,6 +42,7 @@ from tmtrustmoney_engine.integrations.supabase.json_codec import (
     JsonCodecError,
     JsonValue,
     decimal_text,
+    encode_json,
     normalize_json_value,
 )
 
@@ -124,15 +127,9 @@ def test_deposit_request_returns_transactions_not_financial_events() -> None:
     assert contract_for(RpcName.CREATE_ADMIN_TRANSACTION_DECISION).returns == "financial_events"
 
 
-def test_only_complete_pending_order_remains_undocumented() -> None:
-    undocumented = set(undocumented_rpcs())
-
-    assert undocumented == {RpcName.COMPLETE_PENDING_ORDER}
-    assert RpcName.COMPLETE_ORDER_EVENT not in undocumented
-    assert RpcName.CLAIM_FINANCIAL_EVENTS not in undocumented
-    assert RpcName.FAIL_LIQUIDATION_EVENT not in undocumented
-    assert RpcName.ENQUEUE_LIQUIDATION not in undocumented
-    assert RpcName.CREATE_ENGINE_CLOSE_ORDER_EVENT not in undocumented
+def test_all_rpcs_are_documented() -> None:
+    assert undocumented_rpcs() == ()
+    assert contract_for(RpcName.COMPLETE_PENDING_ORDER).arguments_documented is True
 
 
 def test_no_request_model_targets_an_undocumented_rpc() -> None:
@@ -438,3 +435,114 @@ def test_every_engine_mutation_declares_the_id_it_sends() -> None:
     for request in requests:
         assert durable_request_id(request.arguments()) == request_identifier(request) == REQUEST_ID
         assert request.retry_safe is True
+
+
+EXECUTION_REQUEST_ID = UUID("55555555-5555-4555-8555-555555555555")
+
+
+def _pending_snapshot() -> AccountSnapshot:
+    return AccountSnapshot(
+        balance=Decimal("10000.00"),
+        equity=Decimal("9500.25"),
+        floating_pnl=Decimal("-499.75"),
+        used_margin=Decimal("2000.00"),
+        free_margin=Decimal("7500.25"),
+        pending_margin=Decimal("0.00"),
+        margin_level=Decimal("80.50"),
+    )
+
+
+def test_complete_pending_order_requires_engine_context_and_is_documented() -> None:
+    contract = contract_for(RpcName.COMPLETE_PENDING_ORDER)
+    assert contract.context is RpcAuthContext.ENGINE
+    assert contract.arguments_documented is True
+
+
+def test_complete_pending_order_request_is_associated_with_its_rpc() -> None:
+    request = CompletePendingOrderRequest(
+        order_id=ORDER_ID,
+        execution_request_id=EXECUTION_REQUEST_ID,
+        order_result={},
+        account_snapshot=_pending_snapshot(),
+    )
+    assert request.rpc is RpcName.COMPLETE_PENDING_ORDER
+
+
+def test_complete_pending_order_request_maps_every_confirmed_argument() -> None:
+    request = CompletePendingOrderRequest(
+        order_id=ORDER_ID,
+        execution_request_id=EXECUTION_REQUEST_ID,
+        order_result={"outcome": "filled", "entry_price": Decimal("65000.50")},
+        account_snapshot=_pending_snapshot(),
+    )
+
+    assert request.arguments() == {
+        "p_order_id": str(ORDER_ID),
+        "p_execution_request_id": str(EXECUTION_REQUEST_ID),
+        "p_order_result": {"outcome": "filled", "entry_price": Decimal("65000.50")},
+        "p_account_snapshot": {
+            "balance": Decimal("10000.00"),
+            "equity": Decimal("9500.25"),
+            "floating_pnl": Decimal("-499.75"),
+            "used_margin": Decimal("2000.00"),
+            "free_margin": Decimal("7500.25"),
+            "pending_margin": Decimal("0.00"),
+            "margin_level": Decimal("80.50"),
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("order_id", "not-a-uuid"),
+        ("execution_request_id", "not-a-uuid"),
+        ("order_id", uuid4().int),
+        ("execution_request_id", None),
+    ],
+)
+def test_complete_pending_order_request_rejects_invalid_uuids(field: str, value: object) -> None:
+    kwargs: dict[str, object] = {
+        "order_id": ORDER_ID,
+        "execution_request_id": EXECUTION_REQUEST_ID,
+        "order_result": {},
+        "account_snapshot": _pending_snapshot(),
+    }
+    kwargs[field] = value
+    with pytest.raises(ValueError):
+        CompletePendingOrderRequest(**kwargs)  # type: ignore[arg-type]
+
+
+def test_complete_pending_order_request_rejects_invalid_json_input() -> None:
+    request = CompletePendingOrderRequest(
+        order_id=ORDER_ID,
+        execution_request_id=EXECUTION_REQUEST_ID,
+        order_result={"price": 1.5},
+        account_snapshot=_pending_snapshot(),
+    )
+    with pytest.raises(JsonCodecError):
+        request.arguments()
+
+
+def test_complete_pending_order_request_preserves_decimals_as_json_numbers() -> None:
+    request = CompletePendingOrderRequest(
+        order_id=ORDER_ID,
+        execution_request_id=EXECUTION_REQUEST_ID,
+        order_result={"commission": Decimal("0.00000100")},
+        account_snapshot=_pending_snapshot(),
+    )
+    encoded = encode_json(request.arguments()["p_order_result"])
+    assert '"0.00000100"' not in encoded
+    assert "0.00000100" in encoded
+
+
+def test_complete_pending_order_request_is_not_generically_retry_safe() -> None:
+    request = CompletePendingOrderRequest(
+        order_id=ORDER_ID,
+        execution_request_id=EXECUTION_REQUEST_ID,
+        order_result={},
+        account_snapshot=_pending_snapshot(),
+    )
+    assert request.retry_safe is False
+    assert durable_request_id(request.arguments()) is None
+    assert request_identifier(request) is None

@@ -27,7 +27,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import cast
+from decimal import Decimal
+from typing import Final, cast
+from uuid import UUID
 
 from tmtrustmoney_engine.integrations.supabase.errors import SupabaseProtocolError
 from tmtrustmoney_engine.integrations.supabase.json_codec import JsonValue
@@ -115,3 +117,129 @@ def _protocol_error(result: RpcResult, message: str) -> SupabaseProtocolError:
         attempts=result.attempts,
         possibly_committed=True,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class CompletePendingOrderResponse:
+    """Typed result of ``complete_pending_order_v2``.
+
+    The RPC has two valid variants, selected by the strict boolean
+    ``idempotent``:
+
+    - normal (``False``): the first completion of this execution; carries
+      ``outcome`` (``filled``/``rejected``), ``status``, ``reason`` and
+      ``account_snapshot``;
+    - idempotent (``True``): a replayed completion; carries ``status``,
+      ``entry_price`` (may be SQL ``null`` for a previously rejected order),
+      ``margin``, ``commission`` and ``reject_reason``, and does not promise
+      the normal-only fields (its ``status`` may also have progressed since
+      the original execution).
+    """
+
+    idempotent: bool
+    order_id: UUID
+    execution_request_id: UUID
+    status: str | None = None
+    outcome: str | None = None
+    reason: str | None = None
+    account_snapshot: Mapping[str, JsonValue] | None = None
+    entry_price: JsonValue | None = None
+    margin: JsonValue | None = None
+    commission: JsonValue | None = None
+    reject_reason: str | None = None
+
+
+_NORMAL_OUTCOMES: Final[frozenset[str]] = frozenset({"filled", "rejected"})
+
+
+def parse_complete_pending_order(result: RpcResult) -> CompletePendingOrderResponse:
+    """Parse a ``complete_pending_order_v2`` success into its typed variant."""
+    payload: object = result.payload
+    if not isinstance(payload, Mapping):
+        raise _protocol_error(result, "complete_pending_order_v2 must return a single JSON object")
+    row = cast(Mapping[str, JsonValue], payload)
+
+    idempotent = row.get("idempotent")
+    if not isinstance(idempotent, bool):
+        raise _protocol_error(result, "idempotent must be a boolean")
+
+    order_id = _require_uuid(result, row, "order_id")
+    execution_request_id = _require_uuid(result, row, "execution_request_id")
+    status = _require_string(result, row, "status")
+
+    if idempotent:
+        return CompletePendingOrderResponse(
+            idempotent=True,
+            order_id=order_id,
+            execution_request_id=execution_request_id,
+            status=status,
+            entry_price=_optional_financial_value(result, row, "entry_price"),
+            margin=_require_financial_value(result, row, "margin"),
+            commission=_require_financial_value(result, row, "commission"),
+            reject_reason=_optional_string(result, row, "reject_reason"),
+        )
+
+    outcome = _require_string(result, row, "outcome")
+    if outcome not in _NORMAL_OUTCOMES:
+        raise _protocol_error(result, "normal outcome must be 'filled' or 'rejected'")
+    expected_status = "open" if outcome == "filled" else "rejected"
+    if status != expected_status:
+        raise _protocol_error(result, f"status {status!r} is inconsistent with outcome {outcome!r}")
+    snapshot = row.get("account_snapshot")
+    if not isinstance(snapshot, Mapping):
+        raise _protocol_error(result, "normal response account_snapshot must be a JSON object")
+    return CompletePendingOrderResponse(
+        idempotent=False,
+        order_id=order_id,
+        execution_request_id=execution_request_id,
+        status=status,
+        outcome=outcome,
+        reason=_optional_string(result, row, "reason"),
+        account_snapshot=cast(Mapping[str, JsonValue], snapshot),
+    )
+
+
+def _require_uuid(result: RpcResult, row: Mapping[str, JsonValue], key: str) -> UUID:
+    value = row.get(key)
+    if not isinstance(value, str):
+        raise _protocol_error(result, f"{key} must be a UUID string")
+    try:
+        return UUID(value)
+    except ValueError as exc:
+        raise _protocol_error(result, f"{key} must be a valid UUID") from exc
+
+
+def _require_string(result: RpcResult, row: Mapping[str, JsonValue], key: str) -> str:
+    value = row.get(key)
+    if not isinstance(value, str):
+        raise _protocol_error(result, f"{key} must be a string")
+    return value
+
+
+def _optional_string(result: RpcResult, row: Mapping[str, JsonValue], key: str) -> str | None:
+    value = row.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise _protocol_error(result, f"{key} must be a string or null")
+    return value
+
+
+def _require_financial_value(
+    result: RpcResult, row: Mapping[str, JsonValue], key: str
+) -> JsonValue:
+    value = row.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, Decimal)):
+        raise _protocol_error(result, f"{key} must be a JSON number")
+    return value
+
+
+def _optional_financial_value(
+    result: RpcResult, row: Mapping[str, JsonValue], key: str
+) -> JsonValue | None:
+    value = row.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, Decimal)):
+        raise _protocol_error(result, f"{key} must be a JSON number or null")
+    return value

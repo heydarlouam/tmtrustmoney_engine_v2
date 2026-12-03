@@ -316,6 +316,35 @@ Phase 5.4A (typed V2 order-event parsing & execution calculations) — **Done**:
       CHANGELOG, README); no workers, queue lifecycle, recovery, liquidation,
       application composition, Cloudflare or Supabase schema/RPC changes
 
+Phase 5.4B (complete pending order RPC contract) — **Done**:
+
+- [x] SQL contract confirmed for `complete_pending_order_v2` (ENGINE context,
+      returns `jsonb`): exactly four arguments — `p_order_id uuid`,
+      `p_execution_request_id uuid`, `p_order_result jsonb`,
+      `p_account_snapshot jsonb`; registry entry `COMPLETE_PENDING_ORDER`
+      flipped to documented (`arguments_documented=True`)
+- [x] `CompletePendingOrderRequest` typed request model (extends `RpcRequest`):
+      strict UUID validation for both ids, JSON nonisation via
+      `normalize_json_value` for the order result, `AccountSnapshot`
+      integration-layer snapshot, Decimals preserved as JSON numbers (never
+      float), exact four `p_*` arguments, no `p_request_id`, not generically
+      retry-safe (the deterministic `execution_request_id` is the SQL
+      idempotency key)
+- [x] `CompletePendingOrderResponse` + `parse_complete_pending_order` parser:
+      distinguishes the normal (`idempotent: false`; `outcome` `filled`/
+      `rejected`, consistent `status`, `reason`, `account_snapshot` object)
+      and idempotent (`idempotent: true`; `status`/`entry_price`/`margin`/
+      `commission`/`reject_reason`) variants; malformed successes raise
+      `SupabaseProtocolError` with `possibly_committed=True`; existing generic
+      `parse_completion` unchanged
+- [x] Unit tests: all RPCs documented, ENGINE context, exact argument mapping,
+      invalid UUIDs/JSON rejected, Decimal preservation in JSON encoding, not
+      generically retry-safe; dedicated response tests for both variants and
+      malformed shapes
+- [x] Documentation updates (DECISIONS Q-002); no SQL/schema changes, no
+      pending-order matching, execution orchestration or lifecycle wiring
+      (still future work)
+
 Still planned in Phase 5:
 
 - [ ] Account state loaded from Supabase and reconciled
