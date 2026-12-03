@@ -9,6 +9,35 @@ in `ROADMAP.md`, not here.
 
 ## [Unreleased]
 
+### Phase 4.3 — MarketState
+
+Implements the in-memory market state. No WebSocket client, lifecycle, health,
+Supabase, Cloudflare Worker or trading logic was changed; no dependencies were
+added; no network access occurs in code or tests.
+
+#### Added
+
+- `state/market_state.py`: `MarketState` — at most one latest accepted
+  `MarketQuote` per supported symbol, ordered by `received_at` (strictly newer
+  replaces; older and equal-timestamp quotes are rejected without mutating
+  state; per-symbol independence).
+- Freshness APIs against an explicit UTC `now`: `is_fresh`, `fresh_quote`,
+  `missing_or_stale`, `ready` and `fresh_snapshot`, plus `has_quote`/`latest`
+  for inspecting the stored quote regardless of freshness. The staleness
+  threshold is `TM_PRICE_STALENESS_SECONDS` (default 5 s; the boundary is
+  inclusive); naive or non-datetime `now` values are rejected with
+  `DomainValidationError`.
+- Overall readiness requires a fresh quote for all seven supported symbols; a
+  missing or stale symbol never hides other symbols' fresh quotes, and stale
+  quotes are never returned as usable.
+- `tests/unit/test_market_state.py`: empty state, first quote, per-symbol
+  independence, newer/older/equal-timestamp handling, non-MarketQuote and
+  unsupported-symbol rejection, freshness, staleness, missing-symbol status,
+  partial-freshness isolation, readiness true/false cases, the exact threshold
+  boundary, UTC-aware input validation, and detach snapshot immutability.
+- Decision D-023 (ordering and freshness semantics) and documentation updates
+  in ARCHITECTURE, ROADMAP and README.
+
 ### Phase 4.2 — Market data foundations
 
 Foundations for consuming the existing Cloudflare Price Feed Worker. No

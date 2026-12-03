@@ -8,18 +8,19 @@ fabricated fills, no "close enough" float math. This repository holds the Python
 engine only.
 
 > **Status: Supabase integration (Phase 2) + event-processing RPC contracts
-> (Phase 3) + market data foundations (Phase 4.2).** The foundation exists and
+> (Phase 3) + market data (Phase 4.2–4.3).** The foundation exists and
 > is tested (configuration, logging, six-state health, lifecycle, entry point),
 > as does the Supabase boundary: confirmed RPC contracts, a typed client with
 > classified errors, bounded timeouts and idempotent retries, service-role
 > credential handling, and the refusal to invoke user-context RPCs. The 12
 > engine event-processing RPC contracts (claim/complete/fail/renew for order,
 > financial and liquidation events) are confirmed, typed, validated and
-> unit-tested, including the JSONB Decimal/number rules. Phase 4.2 adds the
+> unit-tested, including the JSONB Decimal/number rules. Phase 4.2 added the
 > WebSocket runtime dependency, the immutable all-`Decimal` `MarketQuote` model
-> and the price-feed settings; the WebSocket client and in-memory market state
-> are still pending in Phase 4. No trading, order, financial or liquidation
-> logic is implemented, and no event workers run. See
+> and the price-feed settings; Phase 4.3 added the in-memory `MarketState`.
+> The WebSocket client that feeds the state remains pending in Phase 4. No
+> trading, order, financial or liquidation logic is implemented, and no event
+> workers run. See
 > [docs/ROADMAP.md](docs/ROADMAP.md) for the current state.
 
 ## Architecture in one paragraph
@@ -66,7 +67,7 @@ tmtrustmoney_engine_v2/
 │   ├── config/secrets.py       # redacting secret value type
 │   ├── domain/models.py        # market quote model (rest planned)
 │   ├── marketdata/client.py    # price feed client (planned)
-│   ├── state/                  # in-memory market and account state (planned)
+│   ├── state/                  # market state implemented; account state planned
 │   ├── orders/processor.py     # order processing (planned)
 │   ├── financial/processor.py  # financial event processing (planned)
 │   ├── liquidation/processor.py# liquidation processing (planned)

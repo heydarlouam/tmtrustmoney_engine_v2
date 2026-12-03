@@ -395,6 +395,44 @@ without a confirmed SQL idempotency key. Do not invent event payload schemas
 beyond the confirmed fields; the returned record columns and completion-result
 schemas stay open (Q-007).
 
+## D-023 — MarketState ordering and freshness semantics
+
+**Decision:** the in-memory `MarketState` (Phase 4.3) keeps at most one latest
+accepted `MarketQuote` per supported symbol. `received_at` is the acceptance
+ordering key: a quote is stored only when it is the first for its symbol, or
+when its `received_at` is strictly newer than the stored quote. Older and
+equal-timestamp quotes are rejected without changing state, so an already
+accepted quote is never overwritten by an ambiguous ordering. A quote for one
+symbol never affects another symbol.
+
+Freshness is evaluated against a caller-supplied UTC `now`: a quote is fresh
+when `now - received_at <= TM_PRICE_STALENESS_SECONDS` (default 5 s), with the
+boundary inclusive. Phase 4.3 uses the worker's `received_at` as the freshness
+clock, so a quote whose `received_at` is later than `now` (e.g. from clock skew)
+currently evaluates as fresh under the inclusive-age rule. This is a known
+temporary limitation, not a guarantee that future-dated quotes are safe: Phase
+4.4 must capture Engine-local receive time and use it as the freshness basis,
+avoiding cross-machine clock skew. The exchange `timestamp` stays opaque and
+informational unless the Phase 4.4 implementation establishes a separately
+justified use, and no new timestamp fields were added to `MarketQuote`. Stored
+quotes are not deleted when they become stale: the latest quote stays available
+for inspection, but only `fresh_quote`, `fresh_snapshot`, `is_fresh` and `ready`
+promise usable data, and none of them returns a stale quote. Overall market-data
+readiness requires a fresh quote for all seven symbols.
+
+**Why:** later trading and financial processing must never execute on a stale
+or ambiguously ordered quote; an explicit `now` argument keeps the behaviour
+deterministic and unit-testable without real time. Keeping the stale quote lets
+operations inspect why a symbol is not ready while the executable view never
+serves stale data.
+
+**Constraint:** do not equate "connected to the worker" with readiness; do not
+drop stored quotes merely because they are stale; do not add a second staleness
+configuration; do not treat a future-dated `received_at` as a safety guarantee —
+the inclusive-age rule accepts it for now, and Phase 4.4 must move freshness to
+Engine-local receive time; do not use the worker `timestamp` as the freshness
+clock.
+
 ## Open questions
 
 ### Q-001 — Dependency pinning strategy

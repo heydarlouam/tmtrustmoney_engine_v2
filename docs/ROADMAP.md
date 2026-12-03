@@ -116,13 +116,23 @@ Phase 4.2 (foundations) — **Done**:
       `TM_PRICE_STARTUP_TIMEOUT_SECONDS` (default 15 s)
 - [x] Unit tests and documentation; no network access
 
+Phase 4.3 (market state) — **Done**:
+
+- [x] In-memory `MarketState`: latest accepted quote per supported symbol, keyed
+      by `received_at` (newer replaces; older and equal-timestamp rejected)
+- [x] Per-symbol freshness against `TM_PRICE_STALENESS_SECONDS` with an explicit,
+      deterministic UTC `now`; the threshold boundary is inclusive
+- [x] Overall readiness requires a fresh quote for all seven symbols; stored
+      latest quotes remain inspectable after going stale but are never returned
+      as usable by the fresh-quote APIs
+- [x] Unit tests (no network, no sleeps) and documentation (D-023)
+
 Remaining in Phase 4 (later steps):
 
 - [ ] WebSocket client for the existing Cloudflare Price Feed Worker
 - [ ] Reconnect with bounded backoff and heartbeat detection
-- [ ] Quote decoding into `Decimal` prices with exchange timestamps
-- [ ] Staleness detection; stale quotes reported as unavailable
-- [ ] In-memory market state with read access for processors
+- [ ] Quote decoding into `Decimal` prices with exchange timestamps; publish
+      accepted quotes into `MarketState`
 - [ ] Price feed readiness check registered with the health monitor
 
 ## Phase 5 — Account state and order processing — **Planned**

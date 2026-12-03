@@ -4,9 +4,9 @@ This document describes the components of TrustMoney Engine V2, their
 responsibilities, their boundaries and how they communicate. It reflects the
 **current** state of the repository: the foundation (configuration, logging,
 health, lifecycle), the Supabase integration boundary, and the market data
-foundations (quote model and price settings, Phase 4.2) are implemented; the
-trading components and the WebSocket client / market state are described as
-intended design and marked as planned.
+foundations (quote model and price settings, Phase 4.2, and the in-memory
+market state, Phase 4.3) are implemented; the WebSocket price-feed client and
+the trading components are described as intended design and marked as planned.
 
 ## System context
 
@@ -134,15 +134,16 @@ publishing accepted quotes into in-memory market state.
 Phase 4.2 laid the foundations: the `websockets` dependency, the immutable
 all-`Decimal` `MarketQuote` domain model (see above), and the price settings
 `TM_PRICE_STALENESS_SECONDS` (default 5 s) and
-`TM_PRICE_STARTUP_TIMEOUT_SECONDS` (default 15 s). Quote decoding, the client,
-market state and readiness wiring are still pending in later Phase 4 steps.
+`TM_PRICE_STARTUP_TIMEOUT_SECONDS` (default 15 s). Quote decoding, the client
+and readiness wiring are still pending in later Phase 4 steps; the in-memory
+market state the client will feed is implemented in Phase 4.3 (see below).
 
 Rules: never fabricate, replay or simulate prices; a stale quote is reported as
 unavailable, not used; prices are never persisted by the engine, and there are
 no per-tick Supabase writes or polling.
 
-Current state: foundations implemented (Phase 4.2); client and market state
-planned (Phase 4).
+Current state: foundations (Phase 4.2) and market state (Phase 4.3)
+implemented; client and readiness wiring planned (Phase 4.4+).
 
 ### State (`state/`)
 
@@ -150,10 +151,34 @@ In-memory market state (latest accepted price per instrument plus timestamp) and
 account state (accounts, balances, open positions the engine is actively
 working with).
 
-Rules: derived and disposable — rebuildable from Supabase and the feed; never
-authoritative; each slice is mutated only by its owning component.
+`MarketState` (implemented, Phase 4.3) stores at most one latest accepted
+`MarketQuote` per supported symbol, keyed by the quote's `received_at`
+timestamp. It answers freshness questions against a caller-supplied UTC `now`:
 
-Current state: planned (Phase 4 for market state, Phase 5 for account state).
+- a quote is fresh when `now - received_at <= TM_PRICE_STALENESS_SECONDS`
+  (default 5 s; the boundary is inclusive);
+- freshness currently uses the worker's `received_at`; a quote whose
+  `received_at` is later than `now` therefore evaluates as fresh under the
+  inclusive-age rule — a known temporary limitation, not a safety guarantee.
+  Phase 4.4 will capture Engine-local receive time as the freshness basis,
+  avoiding cross-machine clock skew; the exchange `timestamp` remains
+  informational/opaque;
+- strictly newer quotes replace the stored quote; older and equal-timestamp
+  quotes are rejected without changing state — `received_at` is the acceptance
+  ordering key, not a monotonic clock;
+- overall market-data readiness requires a fresh quote for **all seven**
+  supported symbols; a missing or stale symbol never hides another symbol's
+  fresh quote;
+- the stored latest quote is kept even after it goes stale so its status can be
+  inspected, but only `fresh_quote` / `fresh_snapshot` / `ready` promise usable
+  data — stale quotes are never returned by those APIs.
+
+Rules: derived and disposable — rebuildable from Supabase and the feed; never
+authoritative; each slice is mutated only by its owning component (the market
+data client publishes accepted quotes into `MarketState`).
+
+Current state: market state implemented (Phase 4.3); account state planned
+(Phase 5).
 
 ### Order processing (`orders/`)
 
