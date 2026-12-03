@@ -659,6 +659,92 @@ freshness logic must remain owned by `MarketState`; quote-side availability is
 guaranteed by the `MarketQuote` domain model and must not be duplicated; new
 rules are added only from confirmed decisions.
 
+## D-029 — Typed V2 order-event parsing and execution calculations (Phase 5.4A)
+
+**Decision:** Phase 5.4A implements two pure modules:
+
+- `orders/events.py` — the typed parser that turns one claimed order-event row
+  (from `claim_order_events_v2`) into an immutable, validated order event model.
+  The live `claim_order_events_v2` returns `SETOF order_events`; the table's
+  primary key is `id`, pinned here and mapped to the internal `event_id`. The
+  remaining assumed claim-row key names are pinned here: `request_id`,
+  `user_id`, `event_type`, `order_id` and `payload`. The per-row column set of
+  the claim RPC is still an open question (Q-007); unknown top-level columns are
+  preserved by the claim parser and ignored. The operation is decided by
+  `event_type` and the order id only — nothing is ever inferred from
+  `exit_price` / `close_reason` / any other traded field.
+- `financial/execution.py` — pure, stateless order-execution calculations:
+  execution-price selection, pending trigger conditions, commission/margin,
+  the single rounding policy and account-snapshot transfers. Every money, price
+  and quantity is `Decimal` (D-004); no I/O, no global state, no randomness.
+
+Confirmed contract points:
+
+- **Per-type payload validation.** `place_order` payloads mirror the confirmed
+  `create_order_request_v2` arguments (`symbol`, `side`, `order_type`, `size`,
+  nullable `pending_price` / `take_profit` / `stop_loss`, `client_request_id`):
+  unknown fields are rejected, an `order_id` is rejected
+  (`UNEXPECTED_ORDER_ID`), monetary JSON numbers coerce to `Decimal` (int or
+  Decimal only), sizes/prices must be positive and finite, strings must be
+  non-empty, and side/order_type must be enum members. `cancel_order` payloads
+  must be empty `{}` — validation is emptiness-first, so any non-empty payload is
+  `INVALID_PAYLOAD_FIELD`. `close_order` payloads are either empty `{}` (manual
+  close, `CloseReason.MANUAL`) or contain exactly `close_reason` with the value
+  `take_profit` / `stop_loss` (automatic close). The allow-list is explicit, not
+  enum membership, because `CloseReason` also contains `LIQUIDATION` — a payload
+  of `manual`, `liquidation`, null or a non-string is rejected. Malformed events
+  raise `OrderEventError` with a stable `OrderEventReason` code.
+- **Deterministic execution request ids.** `execution_request_id(order_id)` is a
+  UUIDv5 over the canonical string form of the order id under the fixed documented
+  namespace `EXECUTION_REQUEST_NAMESPACE`. The same order id always yields the
+  same execution request id, across retries and across process restarts — never a
+  freshly generated random UUID, because a retry of the same logical execution
+  must reuse the same durable id.
+- **The single rounding policy.** 8 decimal places, half-up
+  (`ROUNDING_PRECISION` = `0.00000001`, `ROUNDING_MODE` = `ROUND_HALF_UP`),
+  matching PostgreSQL `numeric` round semantics. Currency snapshot cells
+  (`balance`, `equity`, `floating_pnl`, `free_margin`) quantise to cents
+  (`MONEY_PRECISION` = `0.01`); used/pending margin and margin level keep 8 dp.
+- **Commission and margin formulas.** `commission_for` = `(size / step_size) ×
+  0.40`; `margin_for` = `(size × contract_size × price) / leverage`, with
+  `leverage` taken from the account (never hardcoded). Both results are quantised
+  to 8 dp.
+- **Pending triggers and fills.** The four trigger combinations (`PendingTriggerKind`
+  buy/sell × limit/stop) are evaluated against the relevant Bid/Ask side with
+  **inclusive** boundaries — buy limit when `ask <= pending_price`, sell limit
+  when `bid >= pending_price`, buy stop when `ask >= pending_price`, sell stop
+  when `bid <= pending_price`. The mid is never used to evaluate a trigger; a
+  mid crossing alone cannot trigger an order when the relevant Bid/Ask condition
+  is not satisfied. A triggered pending order fills at the mid (the cross
+  price); an untriggered one raises `PendingOrderNotTriggeredError`. Market
+  orders use the confirmed Bid/Ask
+  mapping mirrored from D-028 (open buy → ask, open sell → bid, close buy → bid,
+  close sell → ask) — mirrored intentionally because `financial/` cannot import
+  `orders/` (D-008).
+- **Account-snapshot relations.** `compute_equity` = balance + floating PnL;
+  `compute_margin_level` = `(equity / used_margin) × 100`, `None` when
+  `used_margin == 0` (matching the nullable `p_account_snapshot.margin_level`).
+  The canonical invariant is `free_margin = equity - used_margin -
+  pending_margin`. `apply_pending_fill` moves the reserved margin from
+  `pending_margin` to `used_margin` and deducts commission from balance;
+  `apply_pending_reject` releases the reserved margin back into free margin.
+  Impossible transfers (negative margin/commission, or margin exceeding the
+  pending margin) raise `SnapshotCalculationError`.
+
+**Why:** the claimed event rows are opaque mappings, so execution cannot proceed
+until the payload contract is pinned; the close-reason source is now the event
+payload itself, not an inference from order fields. Deterministic execution
+request ids are required by the commit/idempotency rules (D-014, D-018, D-021).
+The calculation rules are the smallest confirmed set (formulas and rounding have
+been confirmed; margin thresholds and liquidation policy remain open, Q-004).
+
+**Constraint:** execution decisions must reuse `execution_request_id` (never
+generate a fresh id for a retry of the same logical operation). The parser stays
+strict — a malformed event is rejected with a stable reason, never repaired by
+guessing. Calculations stay pure, `Decimal`-only and deterministic; the Bid/Ask
+mapping is mirrored from D-028 and both sides are covered by tests. New
+execution rules are added only from confirmed decisions.
+
 ## Open questions
 
 ### Q-001 — Dependency pinning strategy
@@ -740,10 +826,14 @@ invented in code.
 The 12 event-processing RPC signatures and validation bounds are confirmed
 (D-022), but the shape of the data they return is not fully pinned:
 
-- `claim_*_events_v2` returns a set of event records; the per-row columns
-  (primary key, payload, attempt count, lease owner, lease expiry, status) are
-  not documented. The engine parses batches as opaque rows and preserves every
-  field, but a worker will need the real columns to act on a row.
+- `claim_*_events_v2` returns a set of event records; `claim_order_events_v2`
+  returns `SETOF order_events`, whose primary key is `id`. The remaining per-row
+  columns (payload, attempt count, lease owner, lease expiry, status) are not
+  documented. The engine parses batches as opaque rows and preserves every
+  field, but a worker will need the real columns to act on a row. Phase 5.4A
+  (D-029) pins `id` (mapped to the internal `event_id`) and the assumed row key
+  names (`request_id`, `user_id`, `event_type`, `order_id`, `payload`) as
+  documented assumptions only; the real column set is still unconfirmed.
 - `complete_*_event_v2` returns a JSON object; only the documented invariants are
   known (order outcomes `opened`/`pending`/`rejected`, close-result fields, and
   liquidation outcome `liquidated` with an orders array). The internal keys of
@@ -781,10 +871,13 @@ above entry; no minimum distances). Still open and intentionally not enforced:
 
 - order lifecycle transitions and per-type cross-field price rules (for example
   whether `pending_price` is required/forbidden per order type);
-- the authoritative open/close discrimination of persisted close orders
-  (deferred until the order-event contract explicitly provides it; the
-  Phase 5.3 validator does not infer intent from `close_reason`/
-  `exit_price`/`closed_at`);
+- the authoritative open/close discrimination of persisted close orders. Phase
+  5.4A (D-029) now pins the close-reason **source** for order events: the
+  `close_order` payload is empty `{}` (manual close) or carries `close_reason`
+  = `take_profit` / `stop_loss` (automatic close), so event-driven close intent
+  is explicit and never inferred. What remains open is how persisted `Order`
+  rows map back to intent without an event payload — the validator still never
+  infers intent from `close_reason` / `exit_price` / `closed_at`;
 - additional sign/cross-field rules on account snapshot fields beyond the
   confirmed non-negative `used_margin` / `pending_margin` (negative
   balance/equity/free_margin are permitted by the liquidation contract);

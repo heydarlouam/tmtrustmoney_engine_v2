@@ -8,7 +8,9 @@ fabricated fills, no "close enough" float math. This repository holds the Python
 engine only.
 
 > **Status: Supabase integration (Phase 2) + event-processing RPC contracts
-> (Phase 3) + market data (Phase 4.2–4.5) + account state (Phase 5.2).**
+> (Phase 3) + market data (Phase 4.2–4.5) + account state (Phase 5.2) + order
+> validation (Phase 5.3) + typed order-event parsing & execution calculations
+> (Phase 5.4A).**
 > The foundation exists and
 > is tested (configuration, logging, six-state health, lifecycle, entry point),
 > as does the Supabase boundary: confirmed RPC contracts, a typed client with
@@ -43,9 +45,24 @@ engine only.
 > with `account_id`-based ownership, last-call-wins order upsert (no assumed
 > version monotonicity), verbatim status storage (no invented transitions),
 > atomic authoritative replacement, and read-only tuple/immutable views — a
-> disposable cache of Supabase truth, not wired into the lifecycle yet. All
-> trading, order, financial and liquidation logic remain
-> pending.
+> disposable cache of Supabase truth, not wired into the lifecycle yet. Phase
+> 5.3 added the structural order validator (`orders/validation.py`): pure,
+> synchronous and stateless, it validates an `Order` against a resolved
+> `Instrument` and the current `MarketState` (instrument existence/enabled,
+> symbol consistency, size min/max/step alignment, SL/TP direction, and
+> fresh-quote prerequisites for market orders) with a stable
+> `OrderValidationReason`, never inferring unconfirmed rules. Phase 5.4A added
+> the typed V2 order-event parser (`orders/events.py`: immutable
+> `PlaceOrderEvent`/`CancelOrderEvent`/`CloseOrderEvent` models, strict per-type
+> payload validation, stable `OrderEventReason` codes, deterministic UUIDv5
+> `execution_request_id`) and the pure execution-calculation module
+> (`financial/execution.py`: 8-dp half-up rounding, commission/margin formulas,
+> the four pending trigger conditions with inclusive Bid/Ask boundaries (buy
+> limit/stop against ask, sell limit/stop against bid), Bid/Ask
+> execution-price mapping, equity/margin-level formulas, and pending-margin
+> transfers on fill/reject). Workers, queue polling/lifecycle, recovery,
+> liquidation, application composition, financial RPC processing and all
+> remaining runtime wiring are still pending.
 > See [docs/ROADMAP.md](docs/ROADMAP.md) for the current state.
 
 ## Architecture in one paragraph
@@ -93,7 +110,10 @@ tmtrustmoney_engine_v2/
 │   ├── domain/models.py        # domain entities (quotes, accounts, orders, instruments)
 │   ├── marketdata/price_feed_client.py  # price feed client (Phase 4.4)
 │   ├── state/                  # market state and account state implemented
+│   ├── orders/validation.py    # structural order validator (Phase 5.3)
+│   ├── orders/events.py        # typed V2 order-event parser (Phase 5.4A)
 │   ├── orders/processor.py     # order processing (planned)
+│   ├── financial/execution.py  # execution calculations (Phase 5.4A)
 │   ├── financial/processor.py  # financial event processing (planned)
 │   ├── liquidation/processor.py# liquidation processing (planned)
 │   ├── integrations/supabase/
@@ -256,8 +276,23 @@ during `starting`, so a failed pre-startup check degrades the engine right away.
   consistency, size min/max/step alignment (`Decimal`-exact), SL/TP direction,
   and fresh-quote availability for market orders (the `MarketQuote` model
   guarantees both bid/ask sides). Unconfirmed rules — per-type price fields and
-  open/close discrimination (deferred until the event contract provides it) —
-  are documented, never invented.
+  open/close discrimination of persisted rows — are documented, never invented.
+- Claimed order events are parsed strictly and typed (`orders/events.py`, Phase
+  5.4A): `place_order` mirrors the confirmed request contract, `cancel_order`
+  payloads must be empty, and `close_order` payloads are empty (manual) or carry
+  `close_reason` = `take_profit`/`stop_loss`; malformed events raise
+  `OrderEventError` with stable `OrderEventReason` codes, and
+  `execution_request_id` is a deterministic UUIDv5 over the order id so retries
+  reuse the same durable id.
+- Execution calculations are pure and deterministic (`financial/execution.py`,
+  Phase 5.4A): 8-dp half-up rounding, commission = `(size / step_size) ×
+  0.40`, margin = `(size × contract_size × price) / leverage` (leverage from
+  the account), inclusive pending-trigger boundaries against the relevant
+  Bid/Ask side (buy limit/stop against ask, sell limit/stop against bid),
+  Bid/Ask
+  market fills, and `free_margin = equity - used_margin - pending_margin` with
+  pending-margin transfers on fill/reject — all `Decimal`-only, no I/O, no
+  randomness.
 - Supabase is the financial source of truth; in-memory state is derived and
   disposable. A financial mutation counts only after its atomic Supabase RPC
   succeeds; RAM is never updated optimistically before that point.

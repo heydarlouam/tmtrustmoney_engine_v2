@@ -5,9 +5,11 @@ responsibilities, their boundaries and how they communicate. It reflects the
 **current** state of the repository: the foundation (configuration, logging,
 health, lifecycle), the Supabase integration boundary, the market data stack
 (quote model and price settings, Phase 4.2, the in-memory market state, Phase
-4.3, and the WebSocket price-feed client, Phase 4.4), and the in-memory
-account state (Phase 5.2) are implemented; the trading components are
-described as intended design and marked as planned.
+4.3, and the WebSocket price-feed client, Phase 4.4), the in-memory account
+state (Phase 5.2), the structural order validator (Phase 5.3), and the typed V2
+order-event parser plus the pure execution-calculation module (Phase 5.4A) are
+implemented; the trading event pipeline and financial/liquidation processors
+are described as intended design and marked as planned.
 
 ## System context
 
@@ -326,8 +328,39 @@ first implemented piece of this package. It is pure, synchronous and stateless:
   infers it from `close_reason`/`exit_price`/`closed_at`
   (see DECISIONS.md, D-026/Q-009).
 
-Current state: structural order validation implemented (Phase 5.3); order
-event processing, execution and financial handoff still planned (Phase 5+).
+Phase 5.4A added the typed V2 order-event parser, `orders/events.py`. A claimed
+row from `claim_order_events_v2` is an opaque mapping (D-022, Q-007); this
+module turns one row into an immutable, validated order event model:
+
+- the operation is decided by `event_type` (`place_order` / `cancel_order` /
+  `close_order`) and the order id only — nothing is ever inferred from
+  `exit_price` / `close_reason` / any other traded field;
+- `parse_order_event(record)` returns a frozen `PlaceOrderEvent` /
+  `CancelOrderEvent` / `CloseOrderEvent`; `parse_order_events(records)` parses a
+  claimed batch preserving order. The live `claim_order_events_v2` returns
+  `SETOF order_events` whose primary key is `id`, mapped to the internal
+  `event_id`; the remaining assumed row keys (`request_id`, `user_id`,
+  `event_type`, `order_id`, `payload`) are documented assumptions pinned in
+  D-029. Unknown top-level row columns are preserved by the claim parser and
+  ignored here;
+- payloads are validated strictly per type: `place_order` mirrors the confirmed
+  `create_order_request_v2` arguments (unknown fields rejected, no `order_id`,
+  `Decimal`-only JSON numbers, positive finite sizes/prices, non-empty strings,
+  enum membership); `cancel_order`'s payload must be empty `{}`; `close_order`'s
+  payload is empty `{}` (manual close) or contains exactly `close_reason` =
+  `take_profit` / `stop_loss` (automatic close) — an explicit allow-list, not
+  enum membership, because `CloseReason` also contains `LIQUIDATION`;
+- malformed events raise `OrderEventError` with a stable `OrderEventReason` code
+  (missing/invalid identity fields, unsupported event type, malformed payload,
+  unknown payload fields, invalid payload fields);
+- `execution_request_id(order_id)` derives a deterministic UUIDv5 execution
+  request id over the order id under the fixed documented namespace
+  `EXECUTION_REQUEST_NAMESPACE`, so a retry of the same logical execution reuses
+  the same durable id (never a freshly generated random UUID; D-029).
+
+Current state: structural order validation (Phase 5.3) and typed order-event
+parsing (Phase 5.4A) implemented; order event processing, execution wiring and
+financial handoff still planned (Phase 5+).
 
 ### Financial event processing (`financial/`)
 
@@ -349,7 +382,39 @@ Rules (see `DECISIONS.md`, D-014):
 The processor depends on a port this package owns; the concrete Supabase
 adapter implements it and is wired in `app/`.
 
-Current state: planned (Phase 6).
+Phase 5.4A added the pure, stateless order-execution calculation module,
+`financial/execution.py`, the financial twin of the structural validator: it
+computes the values an execution decision needs and the account snapshot that
+results from it. It performs no I/O and mutates nothing; every money, price and
+quantity is `Decimal` (D-004):
+
+- the single rounding policy: 8 decimal places, half-up
+  (`ROUNDING_PRECISION` / `ROUNDING_MODE`), matching PostgreSQL `numeric` round
+  semantics; `quantize` / `quantize_money` (currency snapshot cells quantised to
+  cents);
+- `commission_for` = `(size / step_size) × 0.40`; `margin_for` =
+  `(size × contract_size × price) / leverage`, with leverage taken from the
+  account (never hardcoded);
+- the four pending trigger conditions (`PendingTriggerKind` buy/sell ×
+  limit/stop) with inclusive boundaries against the relevant Bid/Ask side
+  (`pending_trigger_kind`, `PendingTrigger.is_triggered`): buy limit/stop
+  against the ask, sell limit/stop against the bid — the mid is never used to
+  evaluate a trigger;
+- `execution_price`: a pending order fills at the mid (cross) once its trigger
+  condition is satisfied (`PendingOrderNotTriggeredError` otherwise); a market
+  order uses the confirmed Bid/Ask mapping (open buy → ask, open sell → bid,
+  close buy → bid, close sell → ask), mirrored intentionally because `financial/`
+  cannot import `orders/` (D-008);
+- `compute_equity` (balance + floating PnL) and `compute_margin_level`
+  (`(equity / used_margin) × 100`, `None` when no margin is in use);
+- `apply_pending_fill` (reserved margin moves pending → used, commission
+  deducted from balance) and `apply_pending_reject` (reserved margin released
+  back into free margin), raising `SnapshotCalculationError` for impossible
+  transfers. The canonical snapshot invariant `free_margin = equity - used_margin
+  - pending_margin` is preserved.
+
+Current state: the pure execution-calculation module is implemented (Phase
+5.4A); the financial processor and its RPC port remain planned (Phase 6).
 
 ### Liquidation processing (`liquidation/`)
 

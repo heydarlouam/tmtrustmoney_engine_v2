@@ -9,6 +9,96 @@ in `ROADMAP.md`, not here.
 
 ## [Unreleased]
 
+### Phase 5.4A — Typed V2 order-event parsing & order-execution calculations
+
+Implements the typed parser that turns one claimed order-event row (from
+`claim_order_events_v2`) into an immutable, validated order event model, plus the
+pure, deterministic financial side of execution (fill prices, trigger
+conditions, margin/commission, rounding and account-snapshot transfers). Pure,
+stateless code only — no workers, queue polling/lifecycle, recovery, liquidation,
+application composition, Cloudflare, or Supabase schema/RPC changes; no new
+dependencies; no network access in code or tests.
+
+#### Added
+
+- `orders/events.py` — `parse_order_event(record)` / `parse_order_events(records)`
+  returning frozen `PlaceOrderEvent` / `CancelOrderEvent` / `CloseOrderEvent`
+  models. The operation is decided by `event_type` and the order id only; nothing
+  is inferred from `exit_price` / `close_reason` / traded fields. Payloads are
+  validated strictly against the confirmed per-type shape:
+  - `place_order` — payload mirrors the confirmed `create_order_request_v2`
+    arguments (`symbol`, `side`, `order_type`, `size`, nullable `pending_price` /
+    `take_profit` / `stop_loss`, `client_request_id`); an `order_id` is rejected
+    (`UNEXPECTED_ORDER_ID`);
+  - `cancel_order` — payload must be empty `{}` (emptiness-first,
+    `INVALID_PAYLOAD_FIELD`); targets an existing `order_id`;
+  - `close_order` — payload is either empty `{}` (manual close, `CloseReason.MANUAL`)
+    or contains exactly `close_reason` with `take_profit` / `stop_loss`
+    (automatic close); `manual`/`liquidation`/null/non-string payload reasons are
+    rejected (explicit allow-list, not enum membership — `CloseReason` also
+    contains `LIQUIDATION`);
+  - malformed identity fields (the row `id`, `request_id`, `user_id`,
+    `order_id`) raise `OrderEventError` with a stable `OrderEventReason` code.
+- `orders/events.py` — `execution_request_id(order_id)`: a deterministic UUIDv5
+  over the order id under the fixed documented namespace
+  `EXECUTION_REQUEST_NAMESPACE`, so a retry of the same logical execution reuses
+  the same durable id (never a fresh random UUID).
+- `financial/execution.py` — the order-execution calculation module:
+  - single rounding policy: 8 decimal places, half-up (`ROUNDING_PRECISION` /
+    `ROUNDING_MODE`), matching PostgreSQL `numeric` round semantics;
+    `quantize` / `quantize_money` (currency cells to cents);
+  - `commission_for` = `(size / step_size) × 0.40`; `margin_for` =
+    `(size × contract_size × price) / leverage` (leverage from the account,
+    never hardcoded);
+  - four pending trigger conditions (`PendingTriggerKind` buy/sell ×
+    limit/stop) with inclusive boundaries against the relevant Bid/Ask side
+    (buy limit/stop against ask, sell limit/stop against bid)
+    (`pending_trigger_kind`, `PendingTrigger.is_triggered`);
+  - `execution_price`: pending orders fill at the mid (cross) after a triggered
+    condition — `PendingOrderNotTriggeredError` otherwise; market orders use the
+    confirmed Bid/Ask mapping (open buy → ask, open sell → bid, close buy → bid,
+    close sell → ask, mirroring D-028);
+  - `compute_equity` (balance + floating PnL), `compute_margin_level`
+    (`(equity / used_margin) × 100`, `None` when no margin in use);
+  - `apply_pending_fill` (reserved margin moves pending → used, commission
+    deducted from balance) and `apply_pending_reject` (reserved margin released
+    back into free margin), with `SnapshotCalculationError` for impossible
+    transfers. Canonical snapshot invariant `free_margin = equity - used_margin -
+    pending_margin` preserved.
+- Public exports in `orders/__init__.py` and `financial/__init__.py`.
+- Tests: `tests/unit/test_order_events.py` (valid place/cancel/close parses,
+  malformed identity fields, unsupported event types, per-type payload strictness,
+  UUIDv5 determinism/namespace) and `tests/unit/test_financial_execution.py`
+  (rounding policy, commission/margin formulas, four trigger kinds with inclusive
+  boundary parametrization, market open/close Bid/Ask mapping, mid-price pending
+  fills, equity/margin-level formulas, fill/reject snapshot margin transfers and
+  error cases).
+
+#### Changed
+
+- `docs/ARCHITECTURE.md` — order-processing and financial sections document the
+  typed event parser (with the assumed claim-row keys pinned in D-029) and the
+  execution-calculation module.
+- `docs/DECISIONS.md` — new decision D-029 (typed order-event parsing and
+  execution calculations); Q-009 updated (close-reason discrimination now
+  provided explicitly by the event payload, still never inferred from order
+  fields).
+- `docs/ROADMAP.md` — Phase 5.4A marked **Done**; remaining Phase 5 items stay
+  planned.
+- `README.md` — status block and engineering rules updated.
+
+#### Notes
+
+- The live `claim_order_events_v2` returns `SETOF order_events`, whose primary
+  key is `id` — parsed and mapped to the internal `event_id`. The remaining
+  assumed row keys (`request_id`, `user_id`, `event_type`, `order_id`,
+  `payload`) are documented assumptions pinned in D-029; the per-row column set
+  of the claim RPC is still an open question (Q-007). Unknown
+  top-level row columns are preserved by the claim parser and ignored here.
+- `financial/execution.py` intentionally mirrors the Bid/Ask mapping from
+  `orders/validation.py` (D-028): `financial/` cannot import `orders/`
+  (D-008), and both implementations are covered by tests.
+
 ### Phase 5.3 — Structural order validation
 
 Implements the dedicated, synchronous, stateless order validator

@@ -276,6 +276,46 @@ Phase 5.3 (order validation) — **Done**:
 - [x] Documentation updates (ARCHITECTURE, DECISIONS D-028 / Q-009,
       CHANGELOG, README); no Supabase, Cloudflare, Flutter or runtime wiring
 
+Phase 5.4A (typed V2 order-event parsing & execution calculations) — **Done**:
+
+- [x] `orders/events.py`: typed parser `parse_order_event` /
+      `parse_order_events` turning one claimed `claim_order_events_v2` row into
+      an immutable, validated `PlaceOrderEvent` / `CancelOrderEvent` /
+      `CloseOrderEvent`; the operation is decided by `event_type` and the order
+      id only (nothing inferred from `exit_price` / `close_reason`)
+- [x] Strict per-type payload validation: `place_order` mirrors the confirmed
+      `create_order_request_v2` arguments (unknown fields rejected, `order_id`
+      rejected, `Decimal`-only JSON numbers, positive finite sizes/prices,
+      non-empty strings, enum membership); `cancel_order` payload must be empty
+      `{}`; `close_order` payload is empty (manual close) or exactly
+      `close_reason` = `take_profit` / `stop_loss` (automatic close; explicit
+      allow-list, not enum membership — `manual`/`liquidation`/null/non-string
+      rejected)
+- [x] Stable `OrderEventError` with `OrderEventReason` codes for malformed
+      identity fields and payload violations; `collections.abc` `Mapping` /
+      `Sequence` typing
+- [x] Deterministic `execution_request_id(order_id)` (UUIDv5 over the order id
+      under the fixed documented `EXECUTION_REQUEST_NAMESPACE`) so retries reuse
+      the same durable id (D-029)
+- [x] `financial/execution.py`: pure, stateless order-execution calculations —
+      8-dp half-up rounding (`quantize` / `quantize_money`), `commission_for` =
+      `(size / step_size) × 0.40`, `margin_for` =
+      `(size × contract_size × price) / leverage` (leverage from the account),
+      four `PendingTriggerKind` conditions with inclusive Bid/Ask boundaries
+      (buy limit/stop against ask, sell limit/stop against bid)
+      (`pending_trigger_kind`, `PendingTrigger.is_triggered`),
+      `execution_price` (pending fills at the mid; market orders use the
+      confirmed Bid/Ask mapping), `compute_equity` / `compute_margin_level`,
+      `apply_pending_fill` / `apply_pending_reject` with the canonical
+      `free_margin = equity - used_margin - pending_margin` invariant
+- [x] Public exports in `orders/__init__.py` and `financial/__init__.py`
+- [x] Unit tests (`tests/unit/test_order_events.py`,
+      `tests/unit/test_financial_execution.py`) with deterministic fixtures; no
+      network, Supabase, real clocks or random IDs
+- [x] Documentation updates (ARCHITECTURE, DECISIONS D-029 / Q-009,
+      CHANGELOG, README); no workers, queue lifecycle, recovery, liquidation,
+      application composition, Cloudflare or Supabase schema/RPC changes
+
 Still planned in Phase 5:
 
 - [ ] Account state loaded from Supabase and reconciled
