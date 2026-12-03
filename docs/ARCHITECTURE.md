@@ -4,8 +4,8 @@ This document describes the components of TrustMoney Engine V2, their
 responsibilities, their boundaries and how they communicate. It reflects the
 **current** state of the repository: the foundation (configuration, logging,
 health, lifecycle), the Supabase integration boundary, and the market data
-foundations (quote model and price settings, Phase 4.2, and the in-memory
-market state, Phase 4.3) are implemented; the WebSocket price-feed client and
+stack (quote model and price settings, Phase 4.2, the in-memory market state,
+Phase 4.3, and the WebSocket price-feed client, Phase 4.4) are implemented;
 the trading components are described as intended design and marked as planned.
 
 ## System context
@@ -20,8 +20,9 @@ the trading components are described as intended design and marked as planned.
 ### Communication paths
 
 - **Price feed → engine:** persistent WebSocket connection to the existing
-  Cloudflare worker. Prices carry an exchange timestamp so staleness can be
-  detected.
+  Cloudflare worker. The engine captures its own receive time for every message
+  and measures freshness from that local clock; the worker's timestamps are
+  source/ordering metadata, never the freshness basis.
 - **Engine → Supabase:** server-side RPC calls using the service key. The engine
   claims events, acknowledges results, and applies financial effects through
   RPCs. It does not write business data directly into tables and does not
@@ -127,23 +128,42 @@ Current state: `MarketQuote` implemented (Phase 4.2); remaining entities planned
 ### Market data (`marketdata/`)
 
 The existing Cloudflare Price Feed Worker is the engine's sole source of market
-prices. This package will host the WebSocket client for that worker:
-connection, reconnect with bounded backoff, decoding, staleness detection and
-publishing accepted quotes into in-memory market state.
+prices. `marketdata/price_feed_client.py` (implemented, Phase 4.4) is the
+WebSocket client for that worker: connection, reconnect with bounded exponential
+backoff, Decimal-safe decoding, stale-snapshot rejection and publishing accepted
+quotes into in-memory market state.
 
 Phase 4.2 laid the foundations: the `websockets` dependency, the immutable
 all-`Decimal` `MarketQuote` domain model (see above), and the price settings
 `TM_PRICE_STALENESS_SECONDS` (default 5 s) and
-`TM_PRICE_STARTUP_TIMEOUT_SECONDS` (default 15 s). Quote decoding, the client
-and readiness wiring are still pending in later Phase 4 steps; the in-memory
-market state the client will feed is implemented in Phase 4.3 (see below).
+`TM_PRICE_STARTUP_TIMEOUT_SECONDS` (default 15 s). The client captures the
+Engine-local receive time the moment each message arrives and uses it (not the
+worker's `received_at`) as the freshness basis; readiness wiring (health
+registration and startup timeout) is a later Phase 4 step.
+
+The client decodes `connected` and `tick` messages with `json.loads(...,`
+`parse_float=Decimal)`, so JSON prices become `Decimal` — never `float`. The
+initial `connected` snapshot is read from the worker's durable storage and can
+be arbitrarily old, so snapshot prices are **never** inserted into usable
+market state; only live `tick` messages are authoritative. Malformed or invalid
+messages are logged and dropped without failing the connection.
+
+The reconnect backoff resets only after a valid `connected` handshake is
+received — the handshake identity must be exactly `service` =
+`trustmoney-price-hub` and `provider` = `BiQuote` — so a socket that opens
+without the handshake, or delivers a malformed, incomplete or mismatched
+`connected` message, does not reset it. Connection status (`is_connected`)
+indicates an open socket only and is never equivalent to fresh-price readiness,
+which depends on live `tick` arrivals.
 
 Rules: never fabricate, replay or simulate prices; a stale quote is reported as
 unavailable, not used; prices are never persisted by the engine, and there are
-no per-tick Supabase writes or polling.
+no per-tick Supabase writes or polling. The client sends no authentication
+header in this phase: the deployed worker's accepted header name is not yet
+verified, so the configured `TM_PRICE_FEED_TOKEN` is left unused.
 
-Current state: foundations (Phase 4.2) and market state (Phase 4.3)
-implemented; client and readiness wiring planned (Phase 4.4+).
+Current state: client implemented (Phase 4.4) against a mocked WebSocket; health
+integration and lifecycle wiring planned (Phase 4.5).
 
 ### State (`state/`)
 
@@ -151,21 +171,25 @@ In-memory market state (latest accepted price per instrument plus timestamp) and
 account state (accounts, balances, open positions the engine is actively
 working with).
 
-`MarketState` (implemented, Phase 4.3) stores at most one latest accepted
-`MarketQuote` per supported symbol, keyed by the quote's `received_at`
-timestamp. It answers freshness questions against a caller-supplied UTC `now`:
+`MarketState` (implemented, Phase 4.3/4.4) stores at most one latest accepted
+`MarketQuote` per supported symbol inside a private immutable envelope that also
+holds the Engine-local receive time. It answers freshness questions against a
+caller-supplied UTC `now`:
 
-- a quote is fresh when `now - received_at <= TM_PRICE_STALENESS_SECONDS`
+- a quote is fresh when `now - local_received_at <= TM_PRICE_STALENESS_SECONDS`
   (default 5 s; the boundary is inclusive);
-- freshness currently uses the worker's `received_at`; a quote whose
-  `received_at` is later than `now` therefore evaluates as fresh under the
-  inclusive-age rule — a known temporary limitation, not a safety guarantee.
-  Phase 4.4 will capture Engine-local receive time as the freshness basis,
-  avoiding cross-machine clock skew; the exchange `timestamp` remains
-  informational/opaque;
+- freshness is measured exclusively from the Engine-local receive time captured
+  when the quote arrived (Phase 4.4), never from the worker's `received_at`, so
+  cross-machine clock skew and future-dated worker timestamps cannot affect
+  local freshness. The exchange `timestamp` remains informational/opaque.
+  `MarketState.accept()` requires an explicit `local_received_at` (timezone-
+  aware, normalised to UTC); there is no fallback to the worker's `received_at`,
+  which remains the ordering key and source metadata only;
 - strictly newer quotes replace the stored quote; older and equal-timestamp
   quotes are rejected without changing state — `received_at` is the acceptance
-  ordering key, not a monotonic clock;
+  ordering key, not a monotonic clock; a future-dated `received_at` can occupy
+  a slot and block older worker timestamps (documented clock-skew limitation),
+  but never extends local freshness;
 - overall market-data readiness requires a fresh quote for **all seven**
   supported symbols; a missing or stale symbol never hides another symbol's
   fresh quote;

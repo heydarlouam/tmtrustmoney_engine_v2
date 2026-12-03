@@ -9,6 +9,60 @@ in `ROADMAP.md`, not here.
 
 ## [Unreleased]
 
+### Phase 4.4 — Price feed WebSocket client
+
+Implements the async WebSocket client for the existing Cloudflare Price Feed
+Worker. No Supabase, Worker, Flutter, trading, financial, lifecycle or health
+changes were made; no dependencies added; no network access in code or tests.
+
+#### Added
+
+- `marketdata/price_feed_client.py`: `PriceFeedClient` — one background task
+  that connects to the configured worker endpoint, decodes `connected`/`tick`
+  messages with Decimal-safe JSON (`parse_float=Decimal`), publishes accepted
+  `MarketQuote`s into `MarketState`, reconnects with bounded exponential backoff
+  and supports clean cancellation (connect/receive/backoff) without orphan
+  tasks or sockets.
+- Engine-local receive time captured per message and used exclusively for
+  freshness (private immutable envelope in `MarketState`; `MarketQuote`
+  unchanged). `MarketState.accept()` requires a keyword-only
+  `local_received_at` (timezone-aware, normalised to UTC; no fallback to the
+  worker's `received_at`).
+- Initial `connected` snapshot is never inserted into usable market state (its
+  age cannot be proven); live `tick` messages are authoritative.
+- `tests/unit/test_price_feed_client.py`: parsing (incl. absent `mid` and
+  `timestamp` fallbacks), Decimal preservation, validation rejections, snapshot
+  rejection, malformed-message isolation, reconnect/backoff (including the
+  handshake-reset and strict worker-identity cases), the stop/start race, and
+  cancellation during connect/receive/backoff; `test_market_state.py` extended
+  for local-time
+  freshness, ordering and the required-argument rule. All against mocked
+  WebSockets; no network.
+- Decisions D-023 and Q-003 updated; ARCHITECTURE, ROADMAP and README updated.
+
+#### Fixed
+
+- `MarketState.accept()` no longer falls back to the worker's `received_at`:
+  `local_received_at` is required (timezone-aware, normalised to UTC), and
+  explicit `None`, naive datetimes and non-datetime values are rejected.
+- Reconnect backoff resets only after a valid `connected` handshake — `service`
+  must equal `trustmoney-price-hub` and `provider` must equal `BiQuote` — not
+  merely when the WebSocket opens; a malformed, incomplete or mismatched
+  `connected` message does not reset it. WebSocket connection status stays
+  distinct from fresh-price readiness.
+- `PriceFeedClient.stop()` keeps the loop-task reference until cancellation
+  finishes, so a concurrent `start()` during shutdown raises `RuntimeError`
+  instead of spawning a second receive loop.
+
+#### Notes
+
+- `TM_PRICE_FEED_TOKEN` is not sent in this phase: the deployed worker's
+  accepted header name is unverified. The setting is kept and documented.
+- Ordering stays keyed by the worker's `received_at`; a future-dated `received_at`
+  can occupy a slot and block older worker timestamps (documented clock-skew
+  limitation) but never extends local freshness.
+- Health registration/lifecycle wiring of the client remains Phase 4.5.
+
 ### Phase 4.3 — MarketState
 
 Implements the in-memory market state. No WebSocket client, lifecycle, health,

@@ -127,13 +127,41 @@ Phase 4.3 (market state) — **Done**:
       as usable by the fresh-quote APIs
 - [x] Unit tests (no network, no sleeps) and documentation (D-023)
 
-Remaining in Phase 4 (later steps):
+Phase 4.4 (price feed client) — **Done**:
 
-- [ ] WebSocket client for the existing Cloudflare Price Feed Worker
-- [ ] Reconnect with bounded backoff and heartbeat detection
-- [ ] Quote decoding into `Decimal` prices with exchange timestamps; publish
-      accepted quotes into `MarketState`
-- [ ] Price feed readiness check registered with the health monitor
+- [x] `marketdata/price_feed_client.py`: async WebSocket client for the existing
+      Cloudflare Price Feed Worker (connection, decode, publish, reconnect with
+      bounded exponential backoff, clean cancellation on shutdown)
+- [x] Engine-local receive time captured per message and used exclusively for
+      freshness — a required `MarketState.accept()` argument (timezone-aware,
+      normalised to UTC; no fallback to the worker's `received_at`, which stays
+      source/ordering metadata) (private immutable envelope in `MarketState`;
+      `MarketQuote` unchanged)
+- [x] Decimal-safe JSON decoding (`parse_float=Decimal`); optional `mid`
+      computed as `(bid + ask) / 2`; `timestamp` fallback to `receivedAt`
+- [x] Initial `connected` snapshot is never inserted into usable `MarketState`
+      (age cannot be proven); live `tick` messages are the authoritative source
+- [x] Final review corrections (Phase 4.4): reconnect backoff resets only after
+      a valid `connected` handshake with strict worker identity (`service` =
+      `trustmoney-price-hub`, `provider` = `BiQuote`), never on socket open;
+      malformed/incomplete/mismatched `connected` messages do not reset it;
+      WebSocket connection status is not freshness readiness; concurrent
+      `start()` during `stop()` cannot spawn a second receive loop
+- [x] No authentication header sent (deployed worker header name unverified);
+      `TM_PRICE_FEED_TOKEN` unused in this phase
+- [x] Unit tests with mocked WebSocket (no network, no sleeps in production
+      tests): parsing, Decimal preservation, snapshot rejection, malformed
+      messages, reconnect/backoff, cancellation during connect/receive/backoff
+      with no orphan tasks or sockets
+- [x] Documentation updates (ARCHITECTURE, ROADMAP, DECISIONS, CHANGELOG, README)
+
+Remaining in Phase 4 (Phase 4.5):
+
+- [ ] Price feed readiness and health integration: register a price-feed check
+      with the health monitor and wire the client into `app/` lifecycle and
+      composition (start/stop, startup timeout, degraded/ready reporting)
+- [ ] Verify the deployed worker's accepted header name before any auth header
+      is sent; the configured `TM_PRICE_FEED_TOKEN` stays unused until then
 
 ## Phase 5 — Account state and order processing — **Planned**
 

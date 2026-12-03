@@ -406,32 +406,42 @@ accepted quote is never overwritten by an ambiguous ordering. A quote for one
 symbol never affects another symbol.
 
 Freshness is evaluated against a caller-supplied UTC `now`: a quote is fresh
-when `now - received_at <= TM_PRICE_STALENESS_SECONDS` (default 5 s), with the
-boundary inclusive. Phase 4.3 uses the worker's `received_at` as the freshness
-clock, so a quote whose `received_at` is later than `now` (e.g. from clock skew)
-currently evaluates as fresh under the inclusive-age rule. This is a known
-temporary limitation, not a guarantee that future-dated quotes are safe: Phase
-4.4 must capture Engine-local receive time and use it as the freshness basis,
-avoiding cross-machine clock skew. The exchange `timestamp` stays opaque and
-informational unless the Phase 4.4 implementation establishes a separately
-justified use, and no new timestamp fields were added to `MarketQuote`. Stored
-quotes are not deleted when they become stale: the latest quote stays available
-for inspection, but only `fresh_quote`, `fresh_snapshot`, `is_fresh` and `ready`
-promise usable data, and none of them returns a stale quote. Overall market-data
-readiness requires a fresh quote for all seven symbols.
+when `now - local_received_at <= TM_PRICE_STALENESS_SECONDS` (default 5 s),
+with the boundary inclusive. `local_received_at` is the mandatory Engine-local
+receive time captured the moment the message arrives (Phase 4.4), stored in a
+private immutable quote envelope inside `MarketState`; no new timestamp fields
+were added to `MarketQuote`. The worker's `received_at` is never the freshness
+clock: it remains the acceptance ordering key and source metadata, so
+cross-machine clock skew and future-dated worker timestamps cannot make a quote
+appear fresh. Every caller must supply `local_received_at` (timezone-aware,
+normalised to UTC); there is no fallback to the worker's `received_at`. The exchange `timestamp` stays opaque and
+informational, with the client's documented fallback to `receivedAt` when
+absent. Stored quotes are not deleted when they become stale: the latest quote
+stays available for inspection, but only `fresh_quote`, `fresh_snapshot`,
+`is_fresh` and `ready` promise usable data, and none of them returns a stale
+quote. Overall market-data readiness requires a fresh quote for all seven
+symbols, and it can only be earned by live `tick` messages — the initial
+`connected` snapshot is never inserted into usable state because its age cannot
+be proven.
 
 **Why:** later trading and financial processing must never execute on a stale
 or ambiguously ordered quote; an explicit `now` argument keeps the behaviour
 deterministic and unit-testable without real time. Keeping the stale quote lets
 operations inspect why a symbol is not ready while the executable view never
-serves stale data.
+serves stale data. Measuring freshness from Engine-local receive time removes
+the dominant cross-machine clock-skew hazard of using the worker's clock.
 
 **Constraint:** do not equate "connected to the worker" with readiness; do not
 drop stored quotes merely because they are stale; do not add a second staleness
-configuration; do not treat a future-dated `received_at` as a safety guarantee —
-the inclusive-age rule accepts it for now, and Phase 4.4 must move freshness to
-Engine-local receive time; do not use the worker `timestamp` as the freshness
-clock.
+configuration; do not use the worker `timestamp` or `received_at` as the
+freshness clock — `MarketState.accept()` requires an explicit Engine-local
+receive time and has no fallback; do not insert snapshot prices into usable
+state until a freshness source independent of the worker's clock exists; do not
+derive trading decisions from a connected socket alone — live ticks are the only
+authoritative price source. The price-feed client resets its reconnect backoff
+only after a valid `connected` handshake — `service` must equal
+`trustmoney-price-hub` and `provider` must equal `BiQuote` — never merely on
+socket open.
 
 ## Open questions
 
@@ -490,13 +500,16 @@ matches the implemented `MarketQuote` model (Phase 4.2):
   per-symbol staleness tolerance (default 5 s,
   `TM_PRICE_STALENESS_SECONDS`);
 - the initial `connected` snapshot is read from durable storage and can be
-  stale (it survives worker restarts), so snapshot prices must pass the same
-  staleness filter as live ticks;
+  stale (it survives worker restarts); because its age cannot be proven with a
+  clock independent of the worker, Phase 4.4 never inserts snapshot prices into
+  usable market state (D-023) — live `tick` messages are the only authoritative
+  source;
 - startup waits for initial fresh prices under a bounded timeout (default 15 s,
-  `TM_PRICE_STARTUP_TIMEOUT_SECONDS`).
-- how the engine should interpret the opaque upstream `timestamp` field
-  (including any fallback) is an open implementation decision, explicitly
-  deferred to Phase 4.4; Phase 4.2 defines no parsing or fallback policy.
+  `TM_PRICE_STARTUP_TIMEOUT_SECONDS`); that wait is wired in Phase 4.5;
+- the upstream `timestamp` field is opaque and informational. Phase 4.4
+  resolves its handling: when `timestamp` is absent or not a string, the client
+  falls back to `receivedAt` (mirroring the worker); freshness is always
+  measured from Engine-local receive time, never from either worker timestamp.
 
 ### Q-004 — Margin and liquidation rules
 

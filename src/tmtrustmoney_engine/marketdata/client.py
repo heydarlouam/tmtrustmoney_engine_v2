@@ -1,13 +1,16 @@
 """Client for the existing Cloudflare Price Feed Worker.
 
-Planned (see docs/ROADMAP.md, Phase 4) - not implemented yet. Responsibilities:
+Implemented in ``price_feed_client.py`` (Phase 4.4); this module is retained as
+the documented home of the client concept. Responsibilities delivered there:
 
 - hold one WebSocket connection to the price feed worker and reconnect with
   bounded exponential backoff;
-- decode incoming quotes into domain price objects with ``Decimal`` values and
-  an explicit exchange timestamp;
-- detect staleness: a quote older than the configured tolerance is reported as
-  unavailable rather than used;
+- decode incoming quotes into immutable ``MarketQuote`` objects with ``Decimal``
+  values, capturing the Engine-local receive time before parsing and using it
+  as the freshness basis;
+- keep the worker's ``received_at`` as the ordering key and source metadata, and
+  never treat the initial ``connected`` snapshot as usable (its age cannot be
+  proven) — live ``tick`` messages are the only authoritative source;
 - publish accepted quotes to in-memory market state only. Prices are never
   written to PostgreSQL by the engine.
 

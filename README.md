@@ -8,7 +8,7 @@ fabricated fills, no "close enough" float math. This repository holds the Python
 engine only.
 
 > **Status: Supabase integration (Phase 2) + event-processing RPC contracts
-> (Phase 3) + market data (Phase 4.2–4.3).** The foundation exists and
+> (Phase 3) + market data (Phase 4.2–4.4).** The foundation exists and
 > is tested (configuration, logging, six-state health, lifecycle, entry point),
 > as does the Supabase boundary: confirmed RPC contracts, a typed client with
 > classified errors, bounded timeouts and idempotent retries, service-role
@@ -17,11 +17,17 @@ engine only.
 > financial and liquidation events) are confirmed, typed, validated and
 > unit-tested, including the JSONB Decimal/number rules. Phase 4.2 added the
 > WebSocket runtime dependency, the immutable all-`Decimal` `MarketQuote` model
-> and the price-feed settings; Phase 4.3 added the in-memory `MarketState`.
-> The WebSocket client that feeds the state remains pending in Phase 4. No
-> trading, order, financial or liquidation logic is implemented, and no event
-> workers run. See
-> [docs/ROADMAP.md](docs/ROADMAP.md) for the current state.
+> and the price-feed settings; Phase 4.3 added the in-memory `MarketState`;
+> Phase 4.4 added the WebSocket price-feed client that feeds it, using
+> Engine-local receive time for freshness (a required `MarketState.accept()`
+> argument, no fallback to the worker's `received_at`) and treating live ticks
+> as the only authoritative price source; reconnect backoff resets only after a
+> valid `connected` handshake (strict worker identity: `service`=
+> `trustmoney-price-hub`, `provider`=`BiQuote`), and WebSocket connection status
+> is not freshness readiness. Health/lifecycle wiring of the client (Phase
+> 4.5) and all trading,
+> order, financial and liquidation logic remain pending.
+> See [docs/ROADMAP.md](docs/ROADMAP.md) for the current state.
 
 ## Architecture in one paragraph
 
@@ -66,7 +72,7 @@ tmtrustmoney_engine_v2/
 │   ├── config/settings.py      # immutable validated settings
 │   ├── config/secrets.py       # redacting secret value type
 │   ├── domain/models.py        # market quote model (rest planned)
-│   ├── marketdata/client.py    # price feed client (planned)
+│   ├── marketdata/price_feed_client.py  # price feed client (Phase 4.4)
 │   ├── state/                  # market state implemented; account state planned
 │   ├── orders/processor.py     # order processing (planned)
 │   ├── financial/processor.py  # financial event processing (planned)
@@ -94,7 +100,7 @@ it is implemented or planned.
 Runtime dependencies: `httpx` (async HTTP transport for the Supabase RPC
 boundary; see [docs/DECISIONS.md](docs/DECISIONS.md), D-016) and `websockets`
 (WebSocket library for the Cloudflare Price Feed Worker client, added in Phase
-4.2; the client itself lands later in Phase 4).
+4.2 and implemented in Phase 4.4).
 
 ## Setup
 
@@ -145,7 +151,7 @@ shutdown that is not completing and exits with code `5`.
 | `TM_SUPABASE_URL` | yes | — | `https` only, host required, no credentials, no fragment | Supabase project URL |
 | `TM_SUPABASE_SERVICE_KEY` | yes | — | Non-blank, no line breaks; used exactly as provided | Server-side service role key (never exposed to clients) |
 | `TM_PRICE_FEED_URL` | yes | — | `ws` or `wss` only, host required, no credentials, no fragment | WebSocket endpoint of the existing price feed worker |
-| `TM_PRICE_FEED_TOKEN` | no | — | Blank means absent; otherwise used exactly as provided | Optional bearer token for the price feed worker |
+| `TM_PRICE_FEED_TOKEN` | no | — | Blank means absent; otherwise used exactly as provided | Optional bearer token for the price feed worker (reserved; not sent until the worker's accepted header name is verified) |
 | `TM_PRICE_STALENESS_SECONDS` | no | `5.0` | Positive finite number; bool, NaN, infinity, zero and negatives rejected | A quote older than this is unavailable, never executable |
 | `TM_PRICE_STARTUP_TIMEOUT_SECONDS` | no | `15.0` | Positive finite number; bool, NaN, infinity, zero and negatives rejected | Bounded wait for initial fresh prices on startup |
 
