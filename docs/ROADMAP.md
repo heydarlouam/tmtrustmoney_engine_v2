@@ -246,10 +246,39 @@ Phase 5.2 (account state foundation) — **Done**:
 - [x] Documentation updates (ARCHITECTURE, DECISIONS D-027, CHANGELOG,
       README)
 
+Phase 5.3 (order validation) — **Done**:
+
+- [x] Dedicated, synchronous, stateless structural validator in
+      `orders/validation.py` with the public API
+      `validate_order(order, *, instrument, quote_state, now=None)` raising
+      `OrderValidationError` (a `ValueError` with a stable
+      `OrderValidationReason`) on the first violation
+- [x] Instrument existence (unknown vs. disabled) and order/instrument symbol
+      consistency
+- [x] Size rules: positive, within `min_size`/`max_size`, and exact `Decimal`
+      step-size alignment (`size % step_size == 0`)
+- [x] SL/TP directional relationships (buy: SL below entry, TP above entry;
+      sell: TP below entry, SL above entry) with no invented minimum distances
+- [x] Market-order quote prerequisites via existing `MarketState` semantics:
+      unsupported symbol, missing quote and stale quote as distinct reasons
+- [x] Confirmed Bid/Ask execution-side mapping captured as the pure helper
+      `execution_quote_side(position_side, *, closing)` (open buy → ask, open
+      sell → bid, close buy → bid, close sell → ask); the caller must supply
+      the `closing` boolean explicitly — `validate_order` never infers intent
+- [x] Unconfirmed rules intentionally not invented: per-type required/forbidden
+      price fields (e.g. `pending_price` for limit/stop) and the authoritative
+      open/close discrimination of persisted close orders, deferred until the
+      order-event contract provides it (Q-009/D-028)
+- [x] Unit tests (`tests/unit/test_order_validation.py`, 65 tests): valid and
+      invalid cases, Decimal precision edge cases, timezone handling, freshness
+      boundary, confirmed side mapping, no open/close intent inference, and
+      no-input-mutation
+- [x] Documentation updates (ARCHITECTURE, DECISIONS D-028 / Q-009,
+      CHANGELOG, README); no Supabase, Cloudflare, Flutter or runtime wiring
+
 Still planned in Phase 5:
 
 - [ ] Account state loaded from Supabase and reconciled
-- [ ] Order validation rules and rejection reasons
 - [ ] Execution results handed to financial event processing
 - [ ] Order event processing wired into the lifecycle
 - [ ] Position model once the architecture establishes one (Q-008)

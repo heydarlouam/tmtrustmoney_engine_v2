@@ -612,6 +612,53 @@ version-resolution algorithms.
 from a confirmed Supabase contract before any processor treats this state as
 truth for decisions that must not replay.
 
+## D-028 — Structural order validation (Phase 5.3)
+
+**Decision:** Phase 5.3 implements a dedicated, synchronous, stateless order
+validator in `orders/validation.py` with the public API
+`validate_order(order, *, instrument, quote_state, now=None)`. It raises
+`OrderValidationError` (a `ValueError` carrying a stable `OrderValidationReason`
+code) on the first violation.
+
+The caller supplies the resolved `Instrument`, or `None` as the explicit
+missing-instrument result. Market orders also receive the current `MarketState`
+and a UTC `now` for freshness. The validator performs no I/O and mutates
+nothing. Only confirmed rules are enforced:
+
+- instrument existence (unknown vs. disabled are distinct reasons);
+- order/instrument symbol consistency;
+- size: positive, within `min_size`/`max_size`, and an exact multiple of
+  `step_size` using `Decimal` arithmetic only (`size % step_size == 0`);
+- SL/TP directional relationships when a reliable entry price is present:
+  buy → SL below entry, TP above entry; sell → TP below entry, SL above entry.
+  No minimum-distance rule is applied (none is confirmed);
+- market-order quote prerequisites through the existing `MarketState` semantics
+  (never duplicated or weakened): unsupported symbol, missing quote and stale
+  quote are distinct reasons, and the fresh quote's symbol is checked;
+- the confirmed Bid/Ask execution-side mapping (open buy → ask, open sell →
+  bid, close buy → bid, close sell → ask) is recorded and tested as the pure
+  helper `execution_quote_side(position_side, *, closing)`, which requires the
+  caller to explicitly supply the `closing` boolean. `validate_order` never
+  invokes it: the validator does not infer open/close intent from persisted
+  order fields.
+
+The following are explicitly **not** enforced: per-type required/forbidden
+price fields (for example `pending_price` for limit/stop orders — Q-009),
+authoritative open/close discrimination of persisted close orders (deferred
+until the order-event contract explicitly provides it; the validator does not
+infer intent from `close_reason`/`exit_price`/`closed_at`), and all
+margin/risk/financial rules (future phases).
+
+**Why:** order validation must reject invalid orders with a stable, machine-readable
+reason instead of guessing, but must not invent unconfirmed business rules
+(D-026). Keeping the validator pure and delegating quote freshness to
+`MarketState` preserves deterministic, testable behaviour.
+
+**Constraint:** the validator must stay pure, deterministic and non-mutating;
+freshness logic must remain owned by `MarketState`; quote-side availability is
+guaranteed by the `MarketQuote` domain model and must not be duplicated; new
+rules are added only from confirmed decisions.
+
 ## Open questions
 
 ### Q-001 — Dependency pinning strategy
@@ -727,11 +774,17 @@ D-026): order signs (`size > 0`, `leverage > 0`, `version > 0`, `margin >= 0`,
 bounds (`contract_size`, kind vocabulary, `price_precision` 0..10, enabled), and
 account state (`leverage > 0`, non-negative `used_margin` / `pending_margin`;
 `balance`/`equity`/`floating_pnl`/`free_margin`/`margin_level` unrestricted).
-Still open and intentionally not enforced:
+Phase 5.3 (D-028) confirmed and implemented step-size quantisation
+(`size % step_size == 0`, `Decimal`-exact) and the SL/TP directional
+relationships (buy: SL below entry, TP above entry; sell: TP below entry, SL
+above entry; no minimum distances). Still open and intentionally not enforced:
 
-- order lifecycle transitions and cross-field ordering rules (for example
-  `pending_price` required for limit/stop orders);
-- quantisation/step-alignment of order sizes and prices (no confirmed rule);
+- order lifecycle transitions and per-type cross-field price rules (for example
+  whether `pending_price` is required/forbidden per order type);
+- the authoritative open/close discrimination of persisted close orders
+  (deferred until the order-event contract explicitly provides it; the
+  Phase 5.3 validator does not infer intent from `close_reason`/
+  `exit_price`/`closed_at`);
 - additional sign/cross-field rules on account snapshot fields beyond the
   confirmed non-negative `used_margin` / `pending_margin` (negative
   balance/equity/free_margin are permitted by the liquidation contract);

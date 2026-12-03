@@ -173,7 +173,8 @@ additional account snapshot sign/cross-field rules beyond the confirmed non-nega
 DECISIONS.md, D-026).
 
 Current state: `MarketQuote` (Phase 4.2) and the Phase 5.1 entities implemented;
-account state and order validation planned (Phase 5.2+).
+account state implemented (Phase 5.2); structural order validation implemented
+(Phase 5.3, see `orders/validation.py`).
 
 ### Market data (`marketdata/`)
 
@@ -297,7 +298,36 @@ event processing. It is the only owner of the order state machine.
 Rules: re-derive quantities and prices from authoritative data, never trust
 client-supplied values; reject with a defined reason instead of guessing.
 
-Current state: planned (Phase 5).
+Phase 5.3 added the structural order validator, `orders/validation.py`, the
+first implemented piece of this package. It is pure, synchronous and stateless:
+
+- public API: `validate_order(order, *, instrument, quote_state, now=None)`,
+  raising `OrderValidationError` (a `ValueError` carrying a stable
+  `OrderValidationReason`) on the first violation;
+- the caller supplies the resolved `Instrument`; `None` is the explicit
+  missing-instrument result (unknown instrument). A disabled instrument, a
+  symbol mismatch between order and instrument, size violations (positive,
+  min/max, exact `Decimal` step alignment) and the confirmed SL/TP directional
+  relationships (buy: SL < entry < TP; sell: TP < entry < SL) are rejected;
+- market orders additionally require a fresh quote, checked through the
+  existing `MarketState` semantics (never duplicated): unsupported symbol,
+  missing quote and stale quote are distinct reasons, plus a final symbol
+  consistency check on the fresh quote. The `MarketQuote` domain model itself
+  guarantees both sides (bid and ask are mandatory, finite, positive Decimals
+  validated at construction), so the validator does not check optional quote
+  sides. The confirmed Bid/Ask mapping is captured as the pure helper
+  `execution_quote_side(position_side, *, closing)`, whose caller must
+  explicitly supply the `closing` boolean; `validate_order` never infers
+  open/close intent, so it performs no side mapping;
+- none of the unconfirmed rules are invented: per-type required/forbidden price
+  fields (for example `pending_price` for limit/stop) are not enforced, and
+  authoritative open/close discrimination of persisted close orders is deferred
+  until the order-event contract explicitly provides it — the validator never
+  infers it from `close_reason`/`exit_price`/`closed_at`
+  (see DECISIONS.md, D-026/Q-009).
+
+Current state: structural order validation implemented (Phase 5.3); order
+event processing, execution and financial handoff still planned (Phase 5+).
 
 ### Financial event processing (`financial/`)
 

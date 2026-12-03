@@ -9,6 +9,68 @@ in `ROADMAP.md`, not here.
 
 ## [Unreleased]
 
+### Phase 5.3 — Structural order validation
+
+Implements the dedicated, synchronous, stateless order validator
+(`orders/validation.py`) for Phase 5.3: it validates an incoming `Order`
+against a resolved `Instrument` and the current `MarketState` before any
+execution decision. Pure validator only — no execution, fills, margin/risk
+checks, Supabase reader/RPC, event queue or lifecycle wiring. No dependencies
+added; no network access in code or tests.
+
+#### Added
+
+- `orders/validation.py` — `validate_order(order, *, instrument, quote_state,
+  now=None)`, `OrderValidationError` (a `ValueError` with a stable
+  `OrderValidationReason`), `OrderValidationReason`, `QuoteSide`,
+  `execution_quote_side`, `is_step_multiple`.
+- Validation rules:
+  - instrument existence (unknown vs. disabled) and order/instrument symbol
+    consistency;
+  - size: positive, within `min_size`/`max_size`, exact `Decimal` step-size
+    alignment (`size % step_size == 0`);
+  - SL/TP directional relationships when entry price is present (buy: SL
+    below entry, TP above entry; sell: TP below entry, SL above entry); no
+    invented minimum distances;
+  - market-order quote prerequisites via existing `MarketState` semantics:
+    unsupported symbol, missing quote and stale quote as distinct reasons;
+  - confirmed Bid/Ask execution-side mapping captured as the pure helper
+    `execution_quote_side(position_side, *, closing)`, which requires callers
+    to explicitly supply the `closing` boolean; `validate_order` never infers
+    open/close intent, so it performs no side mapping. The `MarketQuote` domain
+    model itself guarantees both sides (mandatory, finite, positive Decimals),
+    so the validator does not duplicate side-level checks.
+- `tests/unit/test_order_validation.py` — 65 unit tests covering valid/invalid
+  cases, Decimal precision edge cases, min/max/step boundaries, timezone
+  handling, freshness boundary inclusivity, confirmed side mapping, no
+  open/close intent inference from persisted fields, no-input-mutation, and the
+  intentionally unenforced price-field rules (documented, not invented).
+
+#### Changed
+
+- `orders/__init__.py` — exports the public validator API.
+- `docs/ARCHITECTURE.md` — order-processing section documents the validator and
+  its confirmed/unconfirmed rule boundary.
+- `docs/DECISIONS.md` — new decision D-028 (structural order validation); Q-009
+  updated (step alignment and SL/TP direction confirmed, per-type price fields
+  and open/close discrimination still open).
+- `docs/ROADMAP.md` — Phase 5.3 marked **Done**; remaining Phase 5 items stay
+  planned.
+
+#### Notes
+
+- The caller supplies the resolved `Instrument` (or `None` as the explicit
+  missing-instrument result) and the `MarketState`; the validator performs no
+  I/O, mutates nothing, and delegates quote freshness to the existing
+  `MarketState` semantics.
+- Unconfirmed rules are intentionally not invented: per-type
+  required/forbidden price fields (e.g. `pending_price` for limit/stop) are not
+  enforced, and authoritative open/close discrimination of persisted close
+  orders is deferred until the order-event contract explicitly provides it — the
+  validator does not infer it from `close_reason`/`exit_price`/`closed_at`.
+- No excluded scope was touched: no Supabase schema/RPC, Cloudflare, Flutter or
+  runtime integration changes.
+
 ### Phase 5.2 — Account state foundation
 
 Implements the synchronous, in-memory `AccountState` component: a multi-account

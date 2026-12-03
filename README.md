@@ -251,6 +251,13 @@ during `starting`, so a failed pre-startup check degrades the engine right away.
   for a financial or trading calculation.**
 - Business rules live in `domain/` and the processors; they never import
   Supabase or WebSocket clients.
+- Orders are validated structurally before any execution decision
+  (`orders/validation.py`, Phase 5.3): instrument existence/enabled, symbol
+  consistency, size min/max/step alignment (`Decimal`-exact), SL/TP direction,
+  and fresh-quote availability for market orders (the `MarketQuote` model
+  guarantees both bid/ask sides). Unconfirmed rules — per-type price fields and
+  open/close discrimination (deferred until the event contract provides it) —
+  are documented, never invented.
 - Supabase is the financial source of truth; in-memory state is derived and
   disposable. A financial mutation counts only after its atomic Supabase RPC
   succeeds; RAM is never updated optimistically before that point.
